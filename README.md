@@ -1,4 +1,4 @@
-Using this code to connect to Spotify is probably forbidden by them and can get your account limited or banned. Needs Spotify Premium. Use at your own risk.
+Unofficial. Needs Spotify Premium. Your account could be limited or banned.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banana-spotify-hero-dark.png" />
@@ -8,7 +8,7 @@ Using this code to connect to Spotify is probably forbidden by them and can get 
 An optional add-on for [Banana](https://github.com/banana-music/banana) that connects Banana to Spotify using your own Spotify Premium account. Banana works fine without it.
 
 > [!WARNING]
-> Use at your own risk. This add-on is unofficial and not endorsed by Spotify. Using it is probably against Spotify's rules and can get your account limited or banned. It requires Spotify Premium.
+> Use at your own risk. Unofficial and not endorsed by Spotify. Needs Spotify Premium. Your account could be limited or banned.
 
 > [!NOTE]
 > Early work. Search, track lookup, and account plumbing are built and tested offline. Interactive sign-in and playback wait on planned additions to Banana's add-on protocol, listed below. No release has been published yet.
