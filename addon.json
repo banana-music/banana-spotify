@@ -10,6 +10,6 @@
   "provider": {
     "source": "spotify",
     "executable": "bin/banana-spotify.exe",
-    "capabilities": ["search", "resolve", "account"]
+    "capabilities": ["search", "resolve", "account", "play"]
   }
 }

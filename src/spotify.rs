@@ -14,12 +14,15 @@ use librespot_core::authentication::Credentials;
 use librespot_core::cache::Cache;
 use librespot_core::config::SessionConfig;
 use librespot_core::session::Session;
-use librespot_oauth::{DeviceAuthClientBuilder, DeviceAuthorization, OAuthError};
+use librespot_oauth::DeviceAuthClientBuilder;
 use librespot_playback::audio_backend;
 use serde::Deserialize;
+use tokio::task::JoinHandle;
 use url::Url;
 
-use crate::protocol::{ErrorCode, MAX_QUERY_BYTES, MAX_TRACKS, MAX_URL_BYTES, Track};
+use crate::protocol::{
+    ErrorCode, MAX_QUERY_BYTES, MAX_TRACKS, MAX_URL_BYTES, Track, is_sign_in_url, is_user_code,
+};
 
 /// Environment variable set by Banana pointing to this add-on's writable AppContainer directory.
 pub const DATA_DIR_ENV: &str = "BANANA_ADDON_DATA";
@@ -599,13 +602,49 @@ fn sanitize_artwork_url(raw: &str) -> Option<String> {
     Some(parsed.to_string())
 }
 
-/// Live runtime coordinating `librespot` `Session`, `login5` token exchange, device OAuth helpers,
-/// and Spotify Web API search/resolve for the stdio loop.
+/// The account as one `account` answer describes it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccountView {
+    pub signed_in: bool,
+    pub display: Option<String>,
+    /// While a sign-in waits for the user: the address to visit and the code to enter there.
+    pub link: Option<(String, Option<String>)>,
+}
+
+impl AccountView {
+    fn signed_in(display: Option<String>) -> Self {
+        Self {
+            signed_in: true,
+            display,
+            link: None,
+        }
+    }
+
+    fn waiting(url: String, code: Option<String>) -> Self {
+        Self {
+            signed_in: false,
+            display: None,
+            link: Some((url, code)),
+        }
+    }
+}
+
+/// A sign-in the user has not finished yet. The task ends with a connected session, or without one.
+struct PendingSignIn {
+    url: String,
+    code: Option<String>,
+    task: JoinHandle<Option<Session>>,
+}
+
+/// Live runtime coordinating `librespot` `Session`, `login5` token exchange, device sign-in and Spotify Web API
+/// search/resolve for the stdio loop.
 pub struct SpotifyRuntime {
+    /// Multi-threaded on purpose: the session and the sign-in keep working while the main thread waits for Banana.
     rt: tokio::runtime::Runtime,
     account: AccountStore,
     client: SpotifyClient<RealSpotifyHttp>,
     session: Option<Session>,
+    pending: Option<PendingSignIn>,
 }
 
 impl SpotifyRuntime {
@@ -614,7 +653,8 @@ impl SpotifyRuntime {
     }
 
     pub fn with_account_store(account: AccountStore) -> Result<Self, String> {
-        let rt = tokio::runtime::Builder::new_current_thread()
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
             .enable_all()
             .build()
             .map_err(|err| format!("tokio runtime init: {err}"))?;
@@ -625,7 +665,12 @@ impl SpotifyRuntime {
             account,
             client: SpotifyClient::new(http),
             session: None,
+            pending: None,
         })
+    }
+
+    pub fn handle(&self) -> tokio::runtime::Handle {
+        self.rt.handle().clone()
     }
 
     /// Returns `(signed_in, display_name)` using the live session when active, otherwise checking
@@ -642,52 +687,95 @@ impl SpotifyRuntime {
         }
     }
 
-    /// Attempts to sign in using cached credentials in `BANANA_ADDON_DATA`.
-    ///
-    /// When no credentials are stored yet, returns `ErrorCode::Unsupported` because protocol v1's
-    /// `Account` message cannot carry an OAuth device code or verification URL back to Banana.
-    pub fn sign_in(&mut self) -> Result<Option<String>, SpotifyFailure> {
-        if let Some(session) = &self.session
-            && !session.is_invalid()
-        {
-            return Ok(sanitize_display(&session.username()));
+    /// What a `status` question gets: a finished sign-in is picked up here.
+    pub fn status(&mut self) -> AccountView {
+        self.finish_sign_in();
+        if let Some(pending) = &self.pending {
+            return AccountView::waiting(pending.url.clone(), pending.code.clone());
         }
-        let Some(creds) = self.account.load_credentials() else {
-            return Err(SpotifyFailure::unsupported());
-        };
-        self.connect_with_credentials(creds, false)
+        let (signed_in, display) = self.account_status();
+        AccountView {
+            signed_in,
+            display,
+            link: None,
+        }
     }
 
-    /// Starts the `librespot-oauth` device authorization flow (outbound HTTPS only, no browser or
-    /// loopback listener needed inside an AppContainer). Ready to wire once Banana's host protocol
-    /// adds `authUrl` and `userCode` to `Account`.
-    pub fn begin_device_auth(&self) -> Result<DeviceAuthorization, OAuthError> {
-        let client_id = SessionConfig::default().client_id;
-        let oauth = DeviceAuthClientBuilder::new(&client_id, OAUTH_SCOPES.to_vec()).build()?;
-        self.rt.block_on(oauth.request_device_code_async())
-    }
-
-    /// Polls Spotify until the user approves `auth`, connects a `librespot` `Session`, and saves
-    /// reusable credentials strictly under `BANANA_ADDON_DATA`.
-    pub fn complete_device_auth(
-        &mut self,
-        auth: &DeviceAuthorization,
-    ) -> Result<Option<String>, SpotifyFailure> {
+    /// Signs in without waiting for the user. With stored credentials it reconnects; otherwise it asks Spotify for a
+    /// code (outbound HTTPS only, so it works inside an AppContainer), returns the address and code to show, and
+    /// finishes in the background once the user approves.
+    pub fn sign_in(&mut self) -> Result<AccountView, SpotifyFailure> {
+        let now = self.status();
+        if now.link.is_some() {
+            return Ok(now);
+        }
+        if self.account.load_credentials().is_some() {
+            let session = self.connected_session()?;
+            return Ok(AccountView::signed_in(sanitize_display(
+                &session.username(),
+            )));
+        }
+        let cache = self.cache()?;
         let client_id = SessionConfig::default().client_id;
         let oauth = DeviceAuthClientBuilder::new(&client_id, OAUTH_SCOPES.to_vec())
             .build()
             .map_err(|_| SpotifyFailure::failed())?;
-        let token = self
+        let auth = self
             .rt
-            .block_on(oauth.poll_for_token_async(auth))
+            .block_on(async {
+                tokio::time::timeout(SESSION_TIMEOUT, oauth.request_device_code_async()).await
+            })
+            .map_err(|_| SpotifyFailure::offline())?
             .map_err(|_| SpotifyFailure::failed())?;
-        let creds = Credentials::with_access_token(token.access_token);
-        self.connect_with_credentials(creds, true)
+        let url = auth.url().to_owned();
+        if !is_sign_in_url(&url) {
+            return Err(SpotifyFailure::failed());
+        }
+        let code = Some(auth.user_code().to_owned()).filter(|code| is_user_code(code));
+        let task = self.rt.spawn(async move {
+            let token = oauth.poll_for_token_async(&auth).await.ok()?;
+            let session = Session::new(SessionConfig::default(), Some(cache));
+            let credentials = Credentials::with_access_token(token.access_token);
+            tokio::time::timeout(SESSION_TIMEOUT, session.connect(credentials, true))
+                .await
+                .ok()?
+                .ok()?;
+            Some(session)
+        });
+        self.pending = Some(PendingSignIn {
+            url: url.clone(),
+            code: code.clone(),
+            task,
+        });
+        Ok(AccountView::waiting(url, code))
     }
 
-    /// Shuts down any active `librespot` session and removes stored credentials from
+    fn finish_sign_in(&mut self) {
+        if !self
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.task.is_finished())
+        {
+            return;
+        }
+        let Some(pending) = self.pending.take() else {
+            return;
+        };
+        if let Ok(Some(session)) = self.rt.block_on(pending.task) {
+            self.replace_session(session);
+        }
+    }
+
+    /// Drops a waiting sign-in, shuts down any active session and removes stored credentials from
     /// `BANANA_ADDON_DATA`.
     pub fn sign_out(&mut self) -> io::Result<()> {
+        if let Some(pending) = self.pending.take() {
+            pending.task.abort();
+            // Waits until the task is really gone, so it cannot save credentials after they are removed.
+            if let Ok(Some(session)) = self.rt.block_on(pending.task) {
+                session.shutdown();
+            }
+        }
         if let Some(session) = self.session.take() {
             session.shutdown();
         }
@@ -709,50 +797,54 @@ impl SpotifyRuntime {
         self.client.resolve(url, &token)
     }
 
-    fn connect_with_credentials(
-        &mut self,
-        creds: Credentials,
-        store_credentials: bool,
-    ) -> Result<Option<String>, SpotifyFailure> {
-        let cache = self
-            .account
+    fn cache(&self) -> Result<Cache, SpotifyFailure> {
+        self.account
             .paths()
             .ok_or_else(SpotifyFailure::failed)?
             .librespot_cache()
-            .map_err(|_| SpotifyFailure::failed())?;
-        let session = Session::new(SessionConfig::default(), Some(cache));
-        self.rt
-            .block_on(tokio::time::timeout(
-                SESSION_TIMEOUT,
-                session.connect(creds, store_credentials),
-            ))
-            .map_err(|_| SpotifyFailure::offline())?
-            .map_err(|_| SpotifyFailure::failed())?;
-        let display = sanitize_display(&session.username());
+            .map_err(|_| SpotifyFailure::failed())
+    }
+
+    fn replace_session(&mut self, session: Session) {
         if let Some(previous) = self.session.replace(session) {
             previous.shutdown();
         }
-        Ok(display)
+    }
+
+    /// The live session, connecting again from stored credentials when there is none.
+    pub fn connected_session(&mut self) -> Result<Session, SpotifyFailure> {
+        if let Some(session) = &self.session
+            && !session.is_invalid()
+        {
+            return Ok(session.clone());
+        }
+        let credentials = self
+            .account
+            .load_credentials()
+            .ok_or_else(SpotifyFailure::failed)?;
+        let cache = self.cache()?;
+        // `Session::new` needs the runtime to be current.
+        let session = {
+            let _runtime = self.rt.enter();
+            Session::new(SessionConfig::default(), Some(cache))
+        };
+        self.rt
+            .block_on(async {
+                tokio::time::timeout(SESSION_TIMEOUT, session.connect(credentials, false)).await
+            })
+            .map_err(|_| SpotifyFailure::offline())?
+            .map_err(|_| SpotifyFailure::failed())?;
+        self.replace_session(session.clone());
+        Ok(session)
     }
 
     fn login5_access_token(&mut self) -> Result<String, SpotifyFailure> {
-        let needs_connect = self
-            .session
-            .as_ref()
-            .is_none_or(|session| session.is_invalid());
-        if needs_connect {
-            let Some(creds) = self.account.load_credentials() else {
-                return Err(SpotifyFailure::failed());
-            };
-            self.connect_with_credentials(creds, false)?;
-        }
-        let session = self.session.as_ref().ok_or_else(SpotifyFailure::failed)?;
+        let session = self.connected_session()?;
         let token = self
             .rt
-            .block_on(tokio::time::timeout(
-                SESSION_TIMEOUT,
-                session.login5().auth_token(),
-            ))
+            .block_on(async {
+                tokio::time::timeout(SESSION_TIMEOUT, session.login5().auth_token()).await
+            })
             .map_err(|_| SpotifyFailure::offline())?
             .map_err(|_| SpotifyFailure::failed())?;
         Ok(token.access_token)
@@ -1008,6 +1100,48 @@ mod tests {
         );
     }
 
+    /// A waiting sign-in is shown until it ends, and signing out drops it.
+    #[test]
+    fn a_waiting_sign_in_is_reported_until_it_ends_or_is_cancelled() {
+        let dir = std::env::temp_dir().join(format!("banana-spotify-wait-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let paths = AddonPaths::new(dir.clone()).unwrap();
+        let mut runtime =
+            SpotifyRuntime::with_account_store(AccountStore::with_paths(paths)).unwrap();
+        let waiting = |runtime: &mut SpotifyRuntime, task| {
+            runtime.pending = Some(PendingSignIn {
+                url: "https://spotify.com/pair".into(),
+                code: Some("ABCD".into()),
+                task,
+            });
+        };
+
+        let task = runtime.rt.spawn(std::future::pending());
+        waiting(&mut runtime, task);
+        let view = AccountView::waiting("https://spotify.com/pair".into(), Some("ABCD".into()));
+        assert_eq!(runtime.status(), view);
+        assert_eq!(runtime.sign_in(), Ok(view));
+        runtime.sign_out().unwrap();
+        assert_eq!(runtime.status().link, None);
+
+        // A sign-in that failed leaves the user signed out.
+        let task = runtime.rt.spawn(async { None });
+        waiting(&mut runtime, task);
+        while !runtime.pending.as_ref().unwrap().task.is_finished() {
+            std::thread::yield_now();
+        }
+        let status = runtime.status();
+        assert_eq!((status.signed_in, status.link), (false, None));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_session_is_made_inside_the_runtime() {
+        let runtime = SpotifyRuntime::with_account_store(AccountStore { paths: None }).unwrap();
+        let _runtime = runtime.rt.enter();
+        Session::new(SessionConfig::default(), None).shutdown();
+    }
+
     #[test]
     fn runtime_handles_signed_out_account_and_validation_offline() {
         let dir = std::env::temp_dir().join(format!("banana-spotify-rt-{}", std::process::id()));
@@ -1017,8 +1151,19 @@ mod tests {
             .expect("runtime builds offline");
 
         assert_eq!(runtime.account_status(), (false, None));
-        assert_eq!(runtime.sign_in(), Err(SpotifyFailure::unsupported()));
+        assert_eq!(
+            runtime.status(),
+            AccountView {
+                signed_in: false,
+                display: None,
+                link: None
+            }
+        );
         runtime.sign_out().unwrap();
+        // The runtime drives its own timers from `Handle::block_on`, which the HTTP transport uses.
+        runtime
+            .handle()
+            .block_on(async { tokio::time::sleep(Duration::from_millis(1)).await });
 
         // Validation errors return Unsupported even when signed out.
         assert_eq!(runtime.search("   "), Err(SpotifyFailure::unsupported()));

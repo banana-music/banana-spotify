@@ -14,8 +14,33 @@ pub const MAX_FROM_ADDON: usize = 1024 * 1024;
 pub const MAX_TRACKS: usize = 50;
 pub const MAX_QUERY_BYTES: usize = 120;
 pub const MAX_URL_BYTES: usize = 500;
-/// Capabilities declared honestly in Phase 2 (`play` waits for Step 2 host playback frames).
-pub const CAPABILITIES: [&str; 3] = ["search", "resolve", "account"];
+pub const MAX_USER_CODE_CHARS: usize = 32;
+pub const MAX_DURATION_MS: u32 = 24 * 60 * 60 * 1000;
+pub const CAPABILITIES: [&str; 4] = ["search", "resolve", "account", "play"];
+
+/// Whether `url` is a sign-in address Banana accepts: HTTPS, a plain host name and URL characters only.
+pub fn is_sign_in_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    url.len() <= MAX_URL_BYTES
+        && url
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._~:/?#=&%+".contains(&b))
+        && host.contains('.')
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+}
+
+/// Whether `code` is a user code Banana accepts.
+pub fn is_user_code(code: &str) -> bool {
+    (1..=MAX_USER_CODE_CHARS).contains(&code.len())
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b' ')
+}
 
 /// Banana to the add-on.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -26,11 +51,55 @@ pub const CAPABILITIES: [&str; 3] = ["search", "resolve", "account"];
     deny_unknown_fields
 )]
 pub enum HostMessage {
-    Hello { protocol: u32, banana: String },
-    Search { id: u32, query: String },
-    Resolve { id: u32, url: String },
-    Account { id: u32, action: AccountAction },
+    Hello {
+        protocol: u32,
+        banana: String,
+    },
+    Search {
+        id: u32,
+        query: String,
+    },
+    Resolve {
+        id: u32,
+        url: String,
+    },
+    Account {
+        id: u32,
+        action: AccountAction,
+    },
+    /// Start a track. `id` names this play: every later playback message and event carries it.
+    Play {
+        id: u32,
+        track: String,
+        position_ms: u32,
+    },
+    Pause {
+        id: u32,
+    },
+    Resume {
+        id: u32,
+    },
+    Stop {
+        id: u32,
+    },
+    Seek {
+        id: u32,
+        position_ms: u32,
+    },
+    Volume {
+        id: u32,
+        percent: u8,
+    },
     Shutdown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PlaybackState {
+    Playing,
+    Paused,
+    Ended,
+    Failed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -84,6 +153,20 @@ pub enum AddonMessage {
         display: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         needs: Option<AccountNeed>,
+        /// Where the user finishes signing in, while a sign-in waits for them.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auth_url: Option<String>,
+        /// The code to enter there.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        user_code: Option<String>,
+    },
+    /// What the play `id` is doing.
+    Playback {
+        id: u32,
+        state: PlaybackState,
+        position_ms: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u32>,
     },
     Error {
         id: u32,
@@ -125,8 +208,26 @@ impl AddonMessage {
                     && name.as_ref().is_none_or(|n| n.chars().count() <= 60)
             }
             Self::Results { tracks, .. } => tracks.len() <= MAX_TRACKS,
-            Self::Account { display, .. } => {
+            Self::Account {
+                signed_in,
+                display,
+                auth_url,
+                user_code,
+                ..
+            } => {
                 display.as_ref().is_none_or(|d| d.chars().count() <= 60)
+                    && auth_url.as_deref().is_none_or(is_sign_in_url)
+                    && user_code.as_deref().is_none_or(is_user_code)
+                    && (user_code.is_none() || auth_url.is_some())
+                    && !(*signed_in && auth_url.is_some())
+            }
+            Self::Playback {
+                position_ms,
+                duration_ms,
+                ..
+            } => {
+                *position_ms <= MAX_DURATION_MS
+                    && duration_ms.is_none_or(|duration| duration <= MAX_DURATION_MS)
             }
             Self::Error { .. } => true,
         }
@@ -152,6 +253,10 @@ pub fn decode_host(body: &[u8]) -> Result<HostMessage, FrameError> {
         Some("search") => &["type", "id", "query"],
         Some("resolve") => &["type", "id", "url"],
         Some("account") => &["type", "id", "action"],
+        Some("play") => &["type", "id", "track", "positionMs"],
+        Some("pause" | "resume" | "stop") => &["type", "id"],
+        Some("seek") => &["type", "id", "positionMs"],
+        Some("volume") => &["type", "id", "percent"],
         Some("shutdown") => &["type"],
         _ => return Err(FrameError::Malformed),
     };
@@ -288,10 +393,67 @@ mod tests {
             signed_in: false,
             display: None,
             needs: Some(AccountNeed::Premium),
+            auth_url: None,
+            user_code: None,
         };
         let expected_account = r#"{"type":"account","id":3,"signedIn":false,"needs":"premium"}"#;
         assert_eq!(encode_frame(&account).unwrap(), framed(expected_account));
         assert_eq!(decode_addon(expected_account.as_bytes()).unwrap(), account);
+    }
+
+    #[test]
+    fn playback_and_sign_in_frames_match_host_contract() {
+        assert_eq!(
+            decode_host(br#"{"type":"play","id":9,"track":"spotify:track:x","positionMs":1500}"#)
+                .unwrap(),
+            HostMessage::Play {
+                id: 9,
+                track: "spotify:track:x".into(),
+                position_ms: 1500
+            }
+        );
+        assert_eq!(
+            decode_host(br#"{"type":"volume","id":9,"percent":40}"#).unwrap(),
+            HostMessage::Volume { id: 9, percent: 40 }
+        );
+        for bad in [
+            r#"{"type":"play","id":9,"track":"x"}"#,
+            r#"{"type":"pause","id":9,"positionMs":1}"#,
+            r#"{"type":"volume","id":9,"percent":400}"#,
+        ] {
+            assert_eq!(
+                decode_host(bad.as_bytes()),
+                Err(FrameError::Malformed),
+                "{bad}"
+            );
+        }
+
+        let playing = AddonMessage::Playback {
+            id: 9,
+            state: PlaybackState::Playing,
+            position_ms: 10,
+            duration_ms: None,
+        };
+        assert_eq!(
+            encode_frame(&playing).unwrap(),
+            framed(r#"{"type":"playback","id":9,"state":"playing","positionMs":10}"#)
+        );
+        let waiting = AddonMessage::Account {
+            id: 2,
+            signed_in: false,
+            display: None,
+            needs: None,
+            auth_url: Some("https://spotify.com/pair?code=ABCD".into()),
+            user_code: Some("ABCD".into()),
+        };
+        assert_eq!(
+            encode_frame(&waiting).unwrap(),
+            framed(
+                r#"{"type":"account","id":2,"signedIn":false,"authUrl":"https://spotify.com/pair?code=ABCD","userCode":"ABCD"}"#
+            )
+        );
+        assert!(!is_sign_in_url("http://spotify.com/pair"));
+        assert!(!is_sign_in_url("https://spotify.com@evil.test/"));
     }
 
     #[test]

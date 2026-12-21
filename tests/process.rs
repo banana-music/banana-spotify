@@ -6,7 +6,7 @@ use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
-const HELLO_REPLY: &str = r#"{"type":"hello","protocol":1,"capabilities":["search","resolve","account"],"name":"Spotify (unofficial)"}"#;
+const HELLO_REPLY: &str = r#"{"type":"hello","protocol":1,"capabilities":["search","resolve","account","play"],"name":"Spotify (unofficial)"}"#;
 
 fn start(data_dir: &Path) -> Child {
     Command::new(env!("CARGO_BIN_EXE_banana-spotify"))
@@ -63,11 +63,19 @@ fn hello_account_search_resolve_and_shutdown_round_trip_cleanly() {
         r#"{"type":"account","id":1,"signedIn":false,"needs":"premium"}"#
     );
 
-    send(&mut stdin, r#"{"type":"account","id":2,"action":"signIn"}"#);
+    // Signing in asks Spotify for a code, so it is not exercised offline. Playing without an account fails at once.
+    send(&mut stdin, r#"{"type":"volume","id":2,"percent":50}"#);
+    send(
+        &mut stdin,
+        r#"{"type":"play","id":2,"track":"spotify:track:4cOdK2wGLETKBW3PvgPWqT","positionMs":0}"#,
+    );
     assert_eq!(
         recv(&mut stdout),
-        r#"{"type":"error","id":2,"code":"unsupported"}"#
+        r#"{"type":"error","id":2,"code":"failed"}"#
     );
+    // Controls for a play that never started say nothing.
+    send(&mut stdin, r#"{"type":"pause","id":2}"#);
+    send(&mut stdin, r#"{"type":"stop","id":2}"#);
 
     send(
         &mut stdin,
