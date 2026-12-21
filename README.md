@@ -1,46 +1,78 @@
-Using this code to connect to Spotify is probably forbidden by them and can get your account limited or banned. Needs Spotify Premium. Use at your own risk.
+Unofficial. Needs Spotify Premium. Your account could be limited or banned.
 
-# Banana Spotify add-on (unofficial)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banana-spotify-hero-dark.png" />
+  <img src="docs/assets/banana-spotify-hero-light.png" alt="Banana plus Spotify: an optional add-on that brings Spotify to Banana. Use at your own risk." width="100%" />
+</picture>
 
-An optional add-on for [Banana](https://github.com/banana-music/banana) that connects Banana to Spotify through `librespot` using your own Spotify Premium account. It is unofficial, not endorsed by Spotify, and stays off until you turn it on in Banana's Settings.
+An optional add-on for [Banana](https://github.com/banana-music/banana) that connects Banana to Spotify using your own Spotify Premium account. Banana works fine without it.
 
-It searches Spotify, signs you in from Banana's Settings and plays through your computer's audio. It needs a Banana build with add-on sign-in and playback.
+> [!WARNING]
+> Use at your own risk. Unofficial and not endorsed by Spotify. Needs Spotify Premium. Your account could be limited or banned.
+
+> [!NOTE]
+> Early work. Search, track lookup, sign-in and playback are built and tested offline, not yet with a real Premium account. It needs a Banana build with add-on sign-in and playback. No release has been published yet.
 
 ## What it does
 
-- **Sign in**: Banana asks the add-on to sign in. The add-on asks Spotify for a device code, and Settings shows the address and code. The browser opens only when you press Open link. Credentials are stored inside `BANANA_ADDON_DATA` (`credentials/credentials.json`), and Sign out removes them and the audio cache.
-- **Search and resolve**: uses the signed-in `librespot` session's `login5` token against `api.spotify.com/v1/search?type=track` and `api.spotify.com/v1/tracks/{id}`, with no Spotify developer keys. Tracks without a valid id, title or artist are dropped, control characters are removed, artwork is limited to `https://i.scdn.co` and `https://mosaic.scdn.co`, and results are capped at 50.
-- **Playback**: `play`, `pause`, `resume`, `stop`, `seek` and `volume` drive a `librespot` player with the `rodio` sink. `playback` messages report `playing`, `paused`, `ended` or `failed` with the position once a second. Every message carries the id of the play it belongs to.
+- Search Spotify from Banana's search bar and open Spotify tracks.
+- Sign in from Banana's Settings: it shows a Spotify address and code, and your browser opens only when you press Open link.
+- Play music with your Premium account inside Banana, with play, pause, resume, stop, seek, and volume controls.
+- Keep your sign-in inside the add-on's own sandboxed data folder (`BANANA_ADDON_DATA`). Signing out deletes the stored credentials and cached audio files.
 
-## Phase 1 spike findings (2026-12-21)
+## Install
 
-- **crates.io `librespot 0.8.0` does not compile on a fresh lockfile** (`vergen 9.1.0` / `vergen-lib` mismatch). Pinned `librespot` `dev` at commit `15e02e86c72d96dd39d548e3749f00abe39ffdde` compiles cleanly on Windows x64 (Rust 1.97.1) using only `librespot-core`, `librespot-oauth`, and `librespot-playback` (`rustls-tls-webpki-roots`, `rodio-backend`, no Connect or discovery crates).
-- **Normal-process Windows audio works**: `rodio 0.21.1` on `cpal 0.16.0` / WASAPI played a 120 ms 440 Hz tone cleanly.
-- **Anonymous Spotify web tokens are blocked**: `open.spotify.com/get_access_token` returns 403, `open.spotify.com/api/token` returns 400, and `oembed` omits the artist name. Signed-in `librespot` `login5` tokens avoid developer keys completely.
+Once a release is published:
+
+1. In Banana, open Settings (the Accounts tab), then the Add-ons group.
+2. Find Spotify (unofficial) and press Install.
+3. Turn it on. Newly installed add-ons start off.
+
+Before a release is published, the card shows Not installed with Install, and "Not published yet." appears only after you press Install. To remove it after installing, press Uninstall and then Confirm uninstall on the same card; that also deletes its data folder, including your sign-in.
+
+## For developers
+
+`addon.json` declares `["search", "resolve", "account", "play"]`. The wire messages are described in Banana's `docs/addons.md`.
+
+## Current status
+
+The `account` handler (`status`, `signIn`, `signOut`) keeps reusable `librespot` credentials strictly inside `BANANA_ADDON_DATA` (`credentials/credentials.json` and `audio/`). `signIn` reconnects stored credentials when present. Otherwise it asks Spotify for a device code with `librespot-oauth`, answers at once with `authUrl` and `userCode`, and waits for your approval in the background. `signOut` cancels a waiting sign-in, shuts down any session and deletes stored credentials and cached audio files.
+
+Search and resolve use the signed-in `librespot` session's `login5` bearer token (`Session::login5().auth_token()`) to query `api.spotify.com/v1/search?type=track` and `api.spotify.com/v1/tracks/{id}` without Spotify developer app keys from Banana. Results map to Banana's `Track` contract: tracks without a valid 22-character base62 id, title, or artist are dropped, control characters are stripped, artwork is restricted to `https://i.scdn.co` or `https://mosaic.scdn.co`, duplicates are removed by id, and answers are capped at 50 tracks.
+
+`src/playback.rs` drives a `librespot` player with the `rodio` sink and `SoftMixer`. `playback` messages report `playing`, `paused`, `ended` or `failed` with `positionMs` once a second, and carry the id of the play they belong to.
+
+## Spike findings (2026-12-21)
+
+- `librespot 0.8.0` from crates.io does not compile on a fresh lockfile (`vergen 9.1.0` and `vergen-lib` mismatch). Pinned `librespot` `dev` at commit `15e02e86c72d96dd39d548e3749f00abe39ffdde` compiles cleanly on Windows x64 (Rust 1.97.1) using only `librespot-core`, `librespot-oauth`, and `librespot-playback` with `rustls-tls-webpki-roots` and `rodio-backend`, and without Connect or discovery crates.
+- Normal-process Windows audio works with `rodio 0.21.1` on `cpal 0.16.0` / WASAPI (tested with a 120 ms 440 Hz tone).
+- Anonymous Spotify web tokens are blocked (`open.spotify.com/get_access_token` returns 403, `open.spotify.com/api/token` returns 400, and `oembed` omits the artist name). Signed-in `librespot` `login5` tokens avoid developer keys.
 
 ## What is untested
 
-- Live Spotify Premium sign-in, including whether Spotify accepts device codes for `librespot`'s default client ID. If it does not, Sign in shows that it did not work, and a different flow is needed.
+- Live Spotify Premium sign-in, including whether Spotify accepts device codes for `librespot`'s default client id. If it does not, sign-in needs a different flow.
 - Live `login5` token exchange against `api.spotify.com/v1/search` and `v1/tracks/{id}`.
 - Live track decryption and audio streaming with a real Spotify Premium account.
 - Audio output from inside a Windows AppContainer (`Banana.Addon.spotify-librespot` with only `internetClient`).
 
 ## Build and test
 
-Needs Rust with the MSVC toolchain on Windows x64. All tests run offline.
+Building requires Rust with the MSVC toolchain on Windows x64 (`rust-toolchain.toml` pins 1.97.1). All tests run offline.
 
 ```
 cargo fmt --all --check
 cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
+node --test tools/release-tools.test.mjs
 ```
 
 ## Releases
 
-Push a tag matching `v<version>` (for example `v0.1.0`). `.github/workflows/release.yml` runs two separate jobs on `windows-latest` with every GitHub Action pinned to a full commit SHA and a pinned compiler in `rust-toolchain.toml`:
+Pushing a tag matching `v<version>` (for example `v0.1.0`) runs `.github/workflows/release.yml` as two jobs on `windows-latest`, with every GitHub Action pinned to a full commit SHA and the compiler pinned in `rust-toolchain.toml`.
 
-1. **`build` job** (read-only permissions, no secrets): runs `cargo test --locked`, builds `banana-spotify.exe` in release mode, and uploads only the executable artifact.
-2. **`release` job** (protected `release-sign` GitHub Environment with required reviewer): starts from a clean checkout, downloads the built executable, stages `bin/banana-spotify.exe` and `addon.json`, writes `banana-addon.json` (failing if the tag does not match `addon.json`'s `version` or if sizes exceed Banana's 64 MiB per-file / 128 MiB total limits), signs the exact index bytes into `banana-addon.json.sig`, verifies the signature against `BANANA_ADDON_PUBLIC_KEY`, and uploads those four files as a **draft** GitHub release (`--draft`) to be published by hand.
+1. The `build` job runs with read-only permissions and no secrets. It executes `cargo test --locked`, builds `banana-spotify.exe` in release mode, and uploads only the executable artifact.
+2. The `release` job runs in the protected `release-sign` GitHub Environment. It downloads the executable, stages `bin/banana-spotify.exe` and `addon.json`, writes `banana-addon.json` (failing on tag/version mismatch or if sizes exceed 64 MiB per file or 128 MiB total), signs the exact index bytes with Ed25519 into `banana-addon.json.sig`, verifies the signature against `BANANA_ADDON_PUBLIC_KEY`, and uploads all four files as a draft GitHub release to be published by hand.
 
-- **Signing key format**: the `release-sign` environment secret `BANANA_ADDON_SIGNING_KEY` holds the 32-byte Ed25519 private seed encoded as either 64 hex characters or base64. The `release-sign` environment variable `BANANA_ADDON_PUBLIC_KEY` holds the matching 32-byte Ed25519 public key (64 hex characters or base64) so a mismatched secret fails the job before uploading.
-- **Local dry run**: run `powershell -File scripts/make-release.ps1` (optionally with `BANANA_ADDON_SIGNING_KEY` and `BANANA_ADDON_PUBLIC_KEY` set to a throwaway test pair). Local dry runs do not pass `--require-public-key`, though `sign-index.mjs` still verifies against `BANANA_ADDON_PUBLIC_KEY` when set. Output lands in `dist/` (gitignored) and nothing is uploaded.
+The `release-sign` secret `BANANA_ADDON_SIGNING_KEY` holds the 32-byte Ed25519 private seed encoded as 64 hex characters or base64. The `release-sign` variable `BANANA_ADDON_PUBLIC_KEY` holds the matching 32-byte Ed25519 public key in the same format so a mismatched secret fails the job before uploading.
+
+For a local dry run, execute `powershell -File scripts/make-release.ps1` (optionally with `BANANA_ADDON_SIGNING_KEY` and `BANANA_ADDON_PUBLIC_KEY` set to a throwaway test pair). Local dry runs do not pass `--require-public-key`, though `sign-index.mjs` still verifies against `BANANA_ADDON_PUBLIC_KEY` when set. Output lands in `dist/` (gitignored) and nothing is uploaded.
