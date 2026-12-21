@@ -5,13 +5,16 @@
 
 use banana_spotify::playback::{Events, Playback};
 use banana_spotify::protocol::{
-    AccountAction, AccountNeed, AddonMessage, CAPABILITIES, FrameError, FrameReader, HostMessage,
-    MAX_TO_ADDON, PROTOCOL, decode_host, encode_frame, write_frame,
+    AccountAction, AccountNeed, AddonMessage, CAPABILITIES, ErrorCode, FrameError, FrameReader,
+    HostMessage, MAX_TO_ADDON, PROTOCOL, decode_host, encode_frame, write_frame,
 };
 use banana_spotify::spotify::{AccountView, SpotifyFailure, SpotifyRuntime};
+use std::collections::VecDeque;
 use std::io::{self, BufReader};
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread;
 
 const NAME: &str = "Spotify (unofficial)";
 
@@ -48,74 +51,156 @@ fn run() -> Result<(), String> {
     };
     send(&hello)?;
 
-    let mut runtime = SpotifyRuntime::from_env()?;
+    let runtime = SpotifyRuntime::from_env()?;
     // Player events arrive on another thread. A write that fails there means Banana is gone, and the end of the input
     // ends the add-on.
     let events: Events = Arc::new(|message| {
         let _ = send(&message);
     });
-    let mut playback = Playback::new(events);
+    let playback = Arc::new(Mutex::new(Playback::new(events)));
+
+    // Two threads share the work. This one reads Banana's messages and does only quick things with them, so a pause,
+    // a stop or a seek never waits. The slow work (a search, a lookup, connecting to Spotify) goes to the other one.
+    let (jobs, incoming) = mpsc::channel();
+    let helper = Arc::clone(&playback);
+    thread::Builder::new()
+        .name("work".into())
+        .spawn(move || {
+            if let Err(reason) = work(runtime, &helper, &incoming) {
+                eprintln!("banana-spotify: {reason}");
+                std::process::exit(1);
+            }
+        })
+        .map_err(|error| format!("work thread: {error}"))?;
+    let hand_over = |job| {
+        jobs.send(job)
+            .map_err(|_| "the work thread ended".to_string())
+    };
+
     loop {
         let Some(frame) = reader.next_frame().map_err(read_error)? else {
             return Ok(());
         };
         let message = decode_host(&frame).map_err(|_| "malformed host message".to_string())?;
-        let answer = match message {
+        match message {
             HostMessage::Shutdown => return Ok(()),
             HostMessage::Hello { .. } => return Err("duplicate hello".into()),
             HostMessage::Account { id, action } => {
                 if action == AccountAction::SignOut {
-                    playback.stop_all();
+                    // At once: the work thread may be busy, and the sound must not outlast the sign-out.
+                    shared(&playback).stop_all();
                 }
-                Some(handle_account(&mut runtime, id, action))
+                hand_over(Work::Account { id, action })?;
             }
-            HostMessage::Search { id, query } => Some(match runtime.search(&query) {
-                Ok(tracks) => AddonMessage::Results { id, tracks },
-                Err(failure) => error_reply(id, failure),
-            }),
-            HostMessage::Resolve { id, url } => Some(match runtime.resolve(&url) {
-                Ok(tracks) => AddonMessage::Results { id, tracks },
-                Err(failure) => error_reply(id, failure),
-            }),
+            HostMessage::Search { id, query } => hand_over(Work::Search { id, query })?,
+            HostMessage::Resolve { id, url } => hand_over(Work::Resolve { id, url })?,
             HostMessage::Play {
                 id,
                 track,
                 position_ms,
             } => {
-                let started = runtime.connected_session().and_then(|session| {
-                    playback
-                        .play(session, &runtime.handle(), id, &track, position_ms)
-                        .map_err(|code| SpotifyFailure {
-                            code,
-                            retry_after_ms: None,
-                        })
-                });
-                started.err().map(|failure| error_reply(id, failure))
+                let wanted = shared(&playback).want(id, &track, position_ms);
+                match wanted {
+                    Ok(()) => hand_over(Work::Play { id })?,
+                    Err(code) => send(&error_reply(id, failure(code)))?,
+                }
             }
-            HostMessage::Pause { id } => {
-                playback.pause(id);
-                None
+            HostMessage::Pause { id } => shared(&playback).pause(id),
+            HostMessage::Resume { id } => shared(&playback).resume(id),
+            HostMessage::Stop { id } => shared(&playback).stop(id),
+            HostMessage::Seek { id, position_ms } => shared(&playback).seek(id, position_ms),
+            HostMessage::Volume { percent, .. } => shared(&playback).set_volume(percent),
+        }
+    }
+}
+
+/// A request that takes time to answer.
+enum Work {
+    Account {
+        id: u32,
+        action: AccountAction,
+    },
+    Search {
+        id: u32,
+        query: String,
+    },
+    Resolve {
+        id: u32,
+        url: String,
+    },
+    /// A play that [`Playback::want`] has noted, waiting for the session.
+    Play {
+        id: u32,
+    },
+}
+
+/// The work thread: answers the requests in the order they came, except that a play goes ahead of searches that still
+/// wait, because a play has to start within Banana's answer limit.
+fn work(
+    mut runtime: SpotifyRuntime,
+    playback: &Mutex<Playback>,
+    incoming: &Receiver<Work>,
+) -> Result<(), String> {
+    let mut queue = VecDeque::new();
+    loop {
+        if queue.is_empty() {
+            match incoming.recv() {
+                Ok(next) => queue.push_back(next),
+                // The reading thread ended with the input.
+                Err(_) => return Ok(()),
             }
-            HostMessage::Resume { id } => {
-                playback.resume(id);
-                None
-            }
-            HostMessage::Stop { id } => {
-                playback.stop(id);
-                None
-            }
-            HostMessage::Seek { id, position_ms } => {
-                playback.seek(id, position_ms);
-                None
-            }
-            HostMessage::Volume { percent, .. } => {
-                playback.set_volume(percent);
-                None
-            }
+        }
+        queue.extend(incoming.try_iter());
+        let Some(next) = queue.remove(next_index(&queue)) else {
+            continue;
+        };
+        let answer = match next {
+            Work::Account { id, action } => Some(handle_account(&mut runtime, id, action)),
+            Work::Search { id, query } => Some(match runtime.search(&query) {
+                Ok(tracks) => AddonMessage::Results { id, tracks },
+                Err(failure) => error_reply(id, failure),
+            }),
+            Work::Resolve { id, url } => Some(match runtime.resolve(&url) {
+                Ok(tracks) => AddonMessage::Results { id, tracks },
+                Err(failure) => error_reply(id, failure),
+            }),
+            Work::Play { id } => match runtime.connected_session() {
+                Ok(session) => {
+                    let started = shared(playback).start(session, &runtime.handle(), id);
+                    started.err().map(|code| error_reply(id, failure(code)))
+                }
+                Err(no_session) => {
+                    // Not when Banana has stopped or replaced the play meanwhile: it asks for nothing more of it.
+                    let wanted = shared(playback).give_up(id);
+                    wanted.then(|| error_reply(id, no_session))
+                }
+            },
         };
         if let Some(answer) = answer {
             send(&answer)?;
         }
+    }
+}
+
+/// The index of the request to answer next.
+fn next_index(queue: &VecDeque<Work>) -> usize {
+    let first_that_is_not_a_search = queue
+        .iter()
+        .position(|job| !matches!(job, Work::Search { .. } | Work::Resolve { .. }));
+    match first_that_is_not_a_search {
+        Some(index) if matches!(queue[index], Work::Play { .. }) => index,
+        _ => 0,
+    }
+}
+
+fn shared(playback: &Mutex<Playback>) -> MutexGuard<'_, Playback> {
+    playback.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn failure(code: ErrorCode) -> SpotifyFailure {
+    SpotifyFailure {
+        code,
+        retry_after_ms: None,
     }
 }
 
@@ -168,4 +253,45 @@ fn read_error(error: FrameError) -> String {
 fn send(message: &AddonMessage) -> Result<(), String> {
     let frame = encode_frame(message).map_err(|error| format!("encode frame: {error}"))?;
     write_frame(&mut io::stdout().lock(), &frame).map_err(|error| format!("write frame: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn search(id: u32) -> Work {
+        Work::Search {
+            id,
+            query: "x".into(),
+        }
+    }
+
+    fn id_of(job: &Work) -> u32 {
+        match job {
+            Work::Account { id, .. }
+            | Work::Search { id, .. }
+            | Work::Resolve { id, .. }
+            | Work::Play { id } => *id,
+        }
+    }
+
+    #[test]
+    fn a_play_goes_ahead_of_searches_that_wait() {
+        let queue = VecDeque::from([search(1), search(2), Work::Play { id: 3 }, search(4)]);
+        assert_eq!(id_of(&queue[next_index(&queue)]), 3);
+    }
+
+    #[test]
+    fn nothing_else_changes_places() {
+        let account = Work::Account {
+            id: 3,
+            action: AccountAction::SignOut,
+        };
+        // Sign-out first: a play behind it must not start before it.
+        let queue = VecDeque::from([search(1), account, Work::Play { id: 4 }]);
+        assert_eq!(next_index(&queue), 0);
+        let queue = VecDeque::from([search(1), search(2)]);
+        assert_eq!(next_index(&queue), 0);
+        assert_eq!(next_index(&VecDeque::new()), 0);
+    }
 }

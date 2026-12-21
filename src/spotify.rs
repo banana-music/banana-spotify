@@ -813,6 +813,8 @@ impl SpotifyRuntime {
 
     /// The live session, connecting again from stored credentials when there is none.
     pub fn connected_session(&mut self) -> Result<Session, SpotifyFailure> {
+        // A sign-in the user has just approved has its session already: connecting again would make a second one.
+        self.finish_sign_in();
         if let Some(session) = &self.session
             && !session.is_invalid()
         {
