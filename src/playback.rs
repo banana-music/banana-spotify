@@ -6,6 +6,7 @@
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread;
 use std::time::Duration;
 
 use librespot_core::{Session, SpotifyUri};
@@ -267,6 +268,11 @@ impl Playback {
         Ok(())
     }
 
+    /// Whether Banana still wants play `id` started: it has not stopped or replaced it since.
+    pub fn is_wanted(&self, id: u32) -> bool {
+        self.wanted.as_ref().is_some_and(|wanted| wanted.id == id)
+    }
+
     /// Gives up on play `id` because no session came. True when Banana still wants it, so that it gets an error.
     pub fn give_up(&mut self, id: u32) -> bool {
         self.wanted.take_if(|wanted| wanted.id == id).is_some()
@@ -361,6 +367,12 @@ impl Playback {
         if let Some(output) = self.output.take() {
             lock(&output.tracker).stopped();
             output.player.stop();
+            // Dropping the player waits for its thread, which can take seconds when it is busy. Neither the thread that
+            // reads Banana's messages nor this lock may wait for that. (If no thread can be made, the closure is
+            // dropped on the spot, and the output with it.)
+            let _ = thread::Builder::new()
+                .name("player-drop".into())
+                .spawn(move || drop(output));
         }
     }
 
@@ -467,8 +479,11 @@ mod tests {
         assert!(playback.wanted.as_ref().unwrap().paused);
         playback.resume(1);
         assert!(!playback.wanted.as_ref().unwrap().paused);
+        assert!(playback.is_wanted(1));
+        assert!(!playback.is_wanted(2));
         assert!(playback.give_up(1));
         assert!(!playback.give_up(1));
+        assert!(!playback.is_wanted(1));
     }
 
     #[test]
