@@ -1,0 +1,79 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
+        with:
+          cache: false
+          build-warnings: ''
+      - name: Run offline tests
+        run: cargo test --locked
+      - name: Build release executable
+        run: cargo build --release --locked
+      - name: Upload executable artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: banana-spotify-exe
+          path: target/release/banana-spotify.exe
+          if-no-files-found: error
+          retention-days: 1
+
+  release:
+    needs: build
+    runs-on: windows-latest
+    environment: release-sign
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22.23.4'
+      - name: Download built executable
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: banana-spotify-exe
+          path: dist/bin
+      - name: Stage addon.json
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not (Test-Path dist/bin/banana-spotify.exe)) { throw 'banana-spotify.exe missing from artifact' }
+          Copy-Item addon.json dist/addon.json
+      - name: Write the release index
+        shell: pwsh
+        env:
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        run: node tools/make-index.mjs dist
+      - name: Sign and verify the release index
+        shell: pwsh
+        env:
+          BANANA_ADDON_SIGNING_KEY: ${{ secrets.BANANA_ADDON_SIGNING_KEY }}
+          BANANA_ADDON_PUBLIC_KEY: ${{ vars.BANANA_ADDON_PUBLIC_KEY }}
+        run: node tools/sign-index.mjs dist/banana-addon.json dist/banana-addon.json.sig --require-public-key
+      - name: Upload the four draft release assets
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not (Test-Path dist/banana-addon.json.sig)) { throw 'banana-addon.json.sig was not written' }
+          if ((Get-Item dist/banana-addon.json.sig).Length -ne 64) { throw 'banana-addon.json.sig must be 64 raw bytes' }
+          gh release create "${{ github.ref_name }}" --draft dist/bin/banana-spotify.exe dist/addon.json dist/banana-addon.json dist/banana-addon.json.sig --title "Banana Spotify add-on ${{ github.ref_name }}" --notes "Unofficial Spotify add-on for Banana (needs Spotify Premium). See the README for details and the disclaimer."

@@ -1,0 +1,24 @@
+[package]
+name = "banana-spotify"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "banana_spotify"
+path = "src/lib.rs"
+
+[[bin]]
+name = "banana-spotify"
+path = "src/main.rs"
+
+[dependencies]
+# Pinned to librespot dev (15e02e86) because crates.io 0.8.0 fails to compile with current vergen-lib resolution.
+librespot-core = { git = "https://github.com/librespot-org/librespot", rev = "15e02e86c72d96dd39d548e3749f00abe39ffdde", default-features = false, features = ["rustls-tls-webpki-roots"] }
+librespot-oauth = { git = "https://github.com/librespot-org/librespot", rev = "15e02e86c72d96dd39d548e3749f00abe39ffdde", default-features = false, features = ["rustls-tls-webpki-roots"] }
+librespot-playback = { git = "https://github.com/librespot-org/librespot", rev = "15e02e86c72d96dd39d548e3749f00abe39ffdde", default-features = false, features = ["rodio-backend", "rustls-tls-webpki-roots"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "sync", "time"] }
+url = "2.5"
