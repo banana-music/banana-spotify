@@ -82,20 +82,30 @@ fn readme_leads_with_disclaimer_and_contains_no_dashes_or_connect_crates() {
     for needle in [
         "v*",
         "windows-latest",
+        "cargo test --locked",
         "cargo build --release --locked",
+        "environment: release-sign",
         "banana-spotify.exe",
         "addon.json",
         "banana-addon.json",
         "banana-addon.json.sig",
         "BANANA_ADDON_SIGNING_KEY",
+        "BANANA_ADDON_PUBLIC_KEY",
+        "--require-public-key",
         "gh release create",
+        "--draft",
     ] {
         assert!(
             release.contains(needle),
             "release workflow includes {needle}"
         );
     }
+    assert!(
+        !release.contains("@v4") && !release.contains("@stable"),
+        "release workflow pins every action to a commit SHA"
+    );
     for file in [
+        "rust-toolchain.toml",
         "scripts/make-release.ps1",
         "tools/make-index.mjs",
         "tools/sign-index.mjs",

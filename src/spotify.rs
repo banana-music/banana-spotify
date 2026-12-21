@@ -31,6 +31,8 @@ const MAX_FIELD_BYTES: usize = 512;
 const MAX_DURATION_MS: u64 = 86_400_000;
 const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+const SESSION_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_AUDIO_CACHE_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_RETRY_AFTER_MS: u64 = 3_600_000;
 const SPOTIFY_API_HOST: &str = "api.spotify.com";
 const OAUTH_SCOPES: [&str; 1] = ["streaming"];
@@ -115,14 +117,15 @@ impl AddonPaths {
         Ok(())
     }
 
-    /// Builds a `librespot` cache rooted strictly inside `BANANA_ADDON_DATA`.
+    /// Builds a `librespot` cache rooted strictly inside `BANANA_ADDON_DATA` with a bounded audio
+    /// cache size (128 MiB).
     pub fn librespot_cache(&self) -> io::Result<Cache> {
         self.ensure_dirs()?;
         Cache::new(
             Some(self.credentials_dir.clone()),
             None,
             Some(self.audio_dir.clone()),
-            None,
+            Some(MAX_AUDIO_CACHE_BYTES),
         )
         .map_err(|_| io::Error::other("librespot cache init failed"))
     }
@@ -170,7 +173,7 @@ impl AccountStore {
         sanitize_display(creds.username.as_deref()?)
     }
 
-    /// Removes stored `librespot` credentials from `BANANA_ADDON_DATA`.
+    /// Removes stored `librespot` credentials and cached audio files from `BANANA_ADDON_DATA`.
     pub fn clear_credentials(&self) -> io::Result<()> {
         let Some(paths) = &self.paths else {
             return Ok(());
@@ -179,8 +182,24 @@ impl AccountStore {
         if file.exists() {
             remove_file_if_present(&file)?;
         }
+        if paths.audio_dir.is_dir() {
+            remove_dir_contents(&paths.audio_dir)?;
+        }
         Ok(())
     }
+}
+
+fn remove_dir_contents(dir: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if entry.file_type()?.is_dir() {
+            fs::remove_dir_all(&path)?;
+        } else {
+            remove_file_if_present(&path)?;
+        }
+    }
+    Ok(())
 }
 
 fn sanitize_display(raw: &str) -> Option<String> {
@@ -703,7 +722,11 @@ impl SpotifyRuntime {
             .map_err(|_| SpotifyFailure::failed())?;
         let session = Session::new(SessionConfig::default(), Some(cache));
         self.rt
-            .block_on(session.connect(creds, store_credentials))
+            .block_on(tokio::time::timeout(
+                SESSION_TIMEOUT,
+                session.connect(creds, store_credentials),
+            ))
+            .map_err(|_| SpotifyFailure::offline())?
             .map_err(|_| SpotifyFailure::failed())?;
         let display = sanitize_display(&session.username());
         if let Some(previous) = self.session.replace(session) {
@@ -726,7 +749,11 @@ impl SpotifyRuntime {
         let session = self.session.as_ref().ok_or_else(SpotifyFailure::failed)?;
         let token = self
             .rt
-            .block_on(session.login5().auth_token())
+            .block_on(tokio::time::timeout(
+                SESSION_TIMEOUT,
+                session.login5().auth_token(),
+            ))
+            .map_err(|_| SpotifyFailure::offline())?
             .map_err(|_| SpotifyFailure::failed())?;
         Ok(token.access_token)
     }
@@ -828,9 +855,13 @@ mod tests {
         assert_eq!(store.cached_username(), None);
 
         fs::write(paths.credentials_file(), b"{}").unwrap();
+        let audio_blob = paths.audio_dir.join("cached.ogg");
+        fs::write(&audio_blob, b"audio").unwrap();
         assert!(paths.credentials_file().is_file());
+        assert!(audio_blob.is_file());
         store.clear_credentials().unwrap();
         assert!(!paths.credentials_file().exists());
+        assert!(!audio_blob.exists());
         let _ = fs::remove_dir_all(&dir);
     }
 

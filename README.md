@@ -45,7 +45,10 @@ cargo test --locked
 
 ## Releases
 
-Push a tag matching `v<version>` (for example `v0.1.0`). `.github/workflows/release.yml` runs on `windows-latest`, builds `banana-spotify.exe` in release mode, stages `bin/banana-spotify.exe` and `addon.json`, writes `banana-addon.json` (failing if the tag does not match `addon.json`'s `version`), signs the exact index bytes into `banana-addon.json.sig`, and uploads those four files as a GitHub release (no zip archive).
+Push a tag matching `v<version>` (for example `v0.1.0`). `.github/workflows/release.yml` runs two separate jobs on `windows-latest` with every GitHub Action pinned to a full commit SHA and a pinned compiler in `rust-toolchain.toml`:
 
-- **Signing key format**: the workflow reads repo secret `BANANA_ADDON_SIGNING_KEY`, which holds the 32-byte Ed25519 private seed encoded as either 64 hex characters or base64. The same key format is used across Banana's official add-on repos; the matching public key lives in the main Banana repo.
-- **Local dry run**: run `powershell -File scripts/make-release.ps1` (optionally with `BANANA_ADDON_SIGNING_KEY` set to a throwaway test seed). Output lands in `dist/` (gitignored) and nothing is uploaded.
+1. **`build` job** (read-only permissions, no secrets): runs `cargo test --locked`, builds `banana-spotify.exe` in release mode, and uploads only the executable artifact.
+2. **`release` job** (protected `release-sign` GitHub Environment with required reviewer): starts from a clean checkout, downloads the built executable, stages `bin/banana-spotify.exe` and `addon.json`, writes `banana-addon.json` (failing if the tag does not match `addon.json`'s `version` or if sizes exceed Banana's 64 MiB per-file / 128 MiB total limits), signs the exact index bytes into `banana-addon.json.sig`, verifies the signature against `BANANA_ADDON_PUBLIC_KEY`, and uploads those four files as a **draft** GitHub release (`--draft`) to be published by hand.
+
+- **Signing key format**: the `release-sign` environment secret `BANANA_ADDON_SIGNING_KEY` holds the 32-byte Ed25519 private seed encoded as either 64 hex characters or base64. The repository variable `BANANA_ADDON_PUBLIC_KEY` holds the matching 32-byte Ed25519 public key (64 hex characters or base64) so a mismatched secret fails the job before uploading.
+- **Local dry run**: run `powershell -File scripts/make-release.ps1` (optionally with `BANANA_ADDON_SIGNING_KEY` and `BANANA_ADDON_PUBLIC_KEY` set to a throwaway test pair). Output lands in `dist/` (gitignored) and nothing is uploaded.
