@@ -1,0 +1,187 @@
+//! What the add-on remembers while it runs, and nowhere else: the pages it loaded a moment ago, and how long Spotify asked
+//! it to be quiet.
+
+use crate::protocol::{Artist, Release, Track};
+use crate::spotify::SpotifyFailure;
+use std::collections::VecDeque;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+const MAX_PAGES: usize = 32;
+const PAGE_LIFE: Duration = Duration::from_secs(10 * 60);
+/// How long to be quiet after a 429 that names no time.
+const DEFAULT_QUIET: Duration = Duration::from_secs(30);
+/// How long the search query counts as unknown to Spotify once it said so.
+const REFUSED_LIFE: Duration = Duration::from_secs(10 * 60);
+
+/// The Spotify services the add-on asks. Each has a limit of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Service {
+    Search,
+    Metadata,
+    WebApi,
+}
+
+/// A loaded page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Page {
+    Artist {
+        artist: Artist,
+        tracks: Vec<Track>,
+        releases: Vec<Release>,
+    },
+    Album {
+        album: Release,
+        tracks: Vec<Track>,
+    },
+}
+
+#[derive(Default)]
+struct Inner {
+    account: u64,
+    /// The pages by reference, the one used last at the end.
+    pages: VecDeque<(String, Instant, Page)>,
+    quiet_until: [Option<Instant>; 3],
+    refused_until: Option<Instant>,
+}
+
+#[derive(Default)]
+pub struct Memory(Mutex<Inner>);
+
+impl Memory {
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Changes with every sign-out. A page asked for under one number is not kept under another.
+    pub fn account(&self) -> u64 {
+        self.lock().account
+    }
+
+    pub fn page(&self, uri: &str, now: Instant) -> Option<Page> {
+        let mut inner = self.lock();
+        inner
+            .pages
+            .retain(|(_, loaded, _)| now.saturating_duration_since(*loaded) < PAGE_LIFE);
+        let at = inner.pages.iter().position(|(kept, ..)| kept == uri)?;
+        let entry = inner.pages.remove(at)?;
+        let page = entry.2.clone();
+        inner.pages.push_back(entry);
+        Some(page)
+    }
+
+    pub fn keep(&self, account: u64, uri: &str, page: &Page, now: Instant) {
+        let mut inner = self.lock();
+        if inner.account != account {
+            return;
+        }
+        inner.pages.retain(|(kept, ..)| kept != uri);
+        if inner.pages.len() == MAX_PAGES {
+            inner.pages.pop_front();
+        }
+        inner.pages.push_back((uri.to_owned(), now, page.clone()));
+    }
+
+    /// The user signed out: every page goes. Spotify's limits stay.
+    pub fn sign_out(&self) {
+        let mut inner = self.lock();
+        inner.account += 1;
+        inner.pages.clear();
+    }
+
+    /// Fails while `service` still wants to be left alone.
+    pub fn may_ask(&self, service: Service, now: Instant) -> Result<(), SpotifyFailure> {
+        let left = self.lock().quiet_until[service as usize]
+            .map(|until| until.saturating_duration_since(now))
+            .filter(|left| !left.is_zero());
+        match left {
+            Some(left) => Err(SpotifyFailure::rate_limited(
+                u64::try_from(left.as_millis()).ok(),
+            )),
+            None => Ok(()),
+        }
+    }
+
+    /// `service` answered 429, and named `retry_after_ms` or nothing.
+    pub fn limited(
+        &self,
+        service: Service,
+        retry_after_ms: Option<u64>,
+        now: Instant,
+    ) -> SpotifyFailure {
+        let quiet = retry_after_ms.map_or(DEFAULT_QUIET, Duration::from_millis);
+        self.lock().quiet_until[service as usize] = Some(now + quiet);
+        SpotifyFailure::rate_limited(u64::try_from(quiet.as_millis()).ok())
+    }
+
+    /// Spotify refused the search query itself, so for a while the other way to search is the only one to try.
+    pub fn refuse_search(&self, now: Instant) {
+        self.lock().refused_until = Some(now + REFUSED_LIFE);
+    }
+
+    pub fn search_refused(&self, now: Instant) -> bool {
+        self.lock().refused_until.is_some_and(|until| now < until)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn page(name: &str) -> Page {
+        Page::Artist {
+            artist: Artist {
+                id: String::new(),
+                name: name.into(),
+                permalink: String::new(),
+                avatar_url: None,
+            },
+            tracks: Vec::new(),
+            releases: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn pages_are_few_young_and_of_this_account() {
+        let (memory, now) = (Memory::default(), Instant::now());
+        let account = memory.account();
+        for n in 0..MAX_PAGES {
+            memory.keep(account, &n.to_string(), &page("x"), now);
+        }
+        // Used again, so page 1 is the oldest when the next one needs a place.
+        assert!(memory.page("0", now).is_some());
+        memory.keep(account, "new", &page("new"), now);
+        assert_eq!(memory.page("new", now), Some(page("new")));
+        assert!(memory.page("0", now).is_some());
+        assert!(memory.page("1", now).is_none());
+        assert!(memory.page("0", now + PAGE_LIFE).is_none());
+
+        memory.keep(account, "a", &page("a"), now);
+        memory.sign_out();
+        assert!(memory.page("a", now).is_none());
+        // One that was still loading when the user signed out.
+        memory.keep(account, "a", &page("a"), now);
+        assert!(memory.page("a", now).is_none());
+    }
+
+    #[test]
+    fn a_limited_service_is_left_alone_until_the_time_it_named() {
+        let (memory, now) = (Memory::default(), Instant::now());
+        let ms = |left| Err(SpotifyFailure::rate_limited(Some(left)));
+        assert_eq!(
+            Err::<(), _>(memory.limited(Service::Metadata, Some(7_000), now)),
+            ms(7_000)
+        );
+        let later = now + Duration::from_secs(5);
+        assert_eq!(memory.may_ask(Service::Metadata, later), ms(2_000));
+        assert_eq!(memory.may_ask(Service::Search, later), Ok(()));
+        memory.sign_out();
+        assert_eq!(memory.may_ask(Service::Metadata, later), ms(2_000));
+        assert_eq!(
+            memory.may_ask(Service::Metadata, now + Duration::from_secs(7)),
+            Ok(())
+        );
+        memory.limited(Service::Search, None, now);
+        assert_eq!(memory.may_ask(Service::Search, now), ms(30_000));
+    }
+}

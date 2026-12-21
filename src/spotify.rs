@@ -1,5 +1,5 @@
-//! Spotify session management under `BANANA_ADDON_DATA`, `login5` token retrieval, Spotify Web
-//! API search/resolve mapping, track link parsing, and `librespot` backend checks.
+//! Spotify session management under `BANANA_ADDON_DATA`, `login5` token retrieval, the requests for search, artist and
+//! album pages and links, track link parsing, and `librespot` backend checks.
 //!
 //! All credentials and audio cache files stay strictly inside `BANANA_ADDON_DATA`. No password,
 //! access token, or secret is ever logged or written outside that directory.
@@ -8,11 +8,14 @@ use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use librespot_core::authentication::Credentials;
 use librespot_core::cache::Cache;
 use librespot_core::config::SessionConfig;
+use librespot_core::error::{Error as LibrespotError, ErrorKind};
 use librespot_core::session::Session;
 use librespot_oauth::DeviceAuthClientBuilder;
 use librespot_playback::audio_backend;
@@ -20,9 +23,13 @@ use serde::Deserialize;
 use tokio::task::JoinHandle;
 use url::Url;
 
+use crate::memory::{Memory, Page, Service};
+use crate::pages;
 use crate::protocol::{
-    ErrorCode, MAX_QUERY_BYTES, MAX_TRACKS, MAX_URL_BYTES, Track, is_sign_in_url, is_user_code,
+    Credit, ErrorCode, MAX_CREDITS, MAX_QUERY_BYTES, MAX_TRACKS, MAX_URL_BYTES, Track,
+    is_sign_in_url, is_user_code,
 };
+use crate::search;
 
 /// Environment variable set by Banana pointing to this add-on's writable AppContainer directory.
 pub const DATA_DIR_ENV: &str = "BANANA_ADDON_DATA";
@@ -37,7 +44,15 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 const SESSION_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_AUDIO_CACHE_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_RETRY_AFTER_MS: u64 = 3_600_000;
-const SPOTIFY_API_HOST: &str = "api.spotify.com";
+/// The most songs the Web API gives for one search.
+const WEB_API_SEARCH_LIMIT: &str = "10";
+/// How often an answer without any result is asked for again.
+const HOLLOW_RETRIES: usize = 2;
+const HOLLOW_WAIT: Duration = Duration::from_millis(250);
+/// The client token helps but is not needed, so it may not hold up a request for long.
+const CLIENT_TOKEN_TIMEOUT: Duration = Duration::from_secs(3);
+const JSON: &str = "application/json";
+const PROTOBUF: &str = "application/x-protobuf";
 const OAUTH_SCOPES: [&str; 1] = ["streaming"];
 
 /// Structured failure returned by Spotify runtime and API calls, ready to map to `AddonMessage::Error`.
@@ -80,6 +95,14 @@ impl SpotifyFailure {
         Self {
             code: ErrorCode::Failed,
             retry_after_ms: None,
+        }
+    }
+
+    fn from_librespot(error: &LibrespotError) -> Self {
+        match error.kind {
+            ErrorKind::Unavailable | ErrorKind::DeadlineExceeded => Self::offline(),
+            ErrorKind::ResourceExhausted => Self::rate_limited(None),
+            _ => Self::failed(),
         }
     }
 }
@@ -270,6 +293,15 @@ pub fn parse_track_id(input: &str) -> Option<String> {
     is_base62_id(id).then(|| id.to_owned())
 }
 
+/// The id in `spotify:<kind>:<id>`, or `None` for anything else.
+pub(crate) fn base62_of<'a>(uri: &'a str, kind: &str) -> Option<&'a str> {
+    let id = uri
+        .strip_prefix("spotify:")?
+        .strip_prefix(kind)?
+        .strip_prefix(':')?;
+    is_base62_id(id).then_some(id)
+}
+
 fn is_base62_id(value: &str) -> bool {
     value.len() == SPOTIFY_ID_LEN && value.bytes().all(|b| b.is_ascii_alphanumeric())
 }
@@ -282,13 +314,33 @@ pub struct HttpResponse {
     pub body: Vec<u8>,
 }
 
-/// Transport abstraction for Spotify Web API `GET` requests.
-pub trait SpotifyHttp {
-    fn get(&self, url: &str, bearer_token: &str) -> Result<HttpResponse, SpotifyFailure>;
+/// One request: a `GET`, or a `POST` when it has a body.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HttpRequest {
+    pub url: String,
+    pub body: Option<Vec<u8>>,
+    /// The type of the body and of the answer.
+    pub content_type: &'static str,
 }
 
-/// Live `reqwest` HTTP transport bound to a `tokio` runtime handle, restricted to HTTPS on
-/// `api.spotify.com` with a 10-second timeout and 4 MiB response cap.
+/// What a request needs from the signed-in session. Holds secrets, so it is never printed.
+#[derive(Clone, Default)]
+pub struct Access {
+    pub bearer_token: String,
+    pub client_token: Option<String>,
+    /// Where the metadata service of this session is.
+    pub base_url: String,
+    /// The listener's country as two capital letters, or empty when the session does not know it yet.
+    pub country: String,
+}
+
+/// Transport abstraction for requests to Spotify.
+pub trait SpotifyHttp {
+    fn send(&self, request: &HttpRequest, access: &Access) -> Result<HttpResponse, SpotifyFailure>;
+}
+
+/// Live `reqwest` HTTP transport bound to a `tokio` runtime handle, restricted to HTTPS on Spotify's own hosts with a
+/// 10-second timeout and 4 MiB response cap.
 #[derive(Clone)]
 pub struct RealSpotifyHttp {
     client: reqwest::Client,
@@ -307,27 +359,43 @@ impl RealSpotifyHttp {
     }
 }
 
+/// `url` when it is HTTPS on a `spotify.com` host. The tokens go nowhere else.
+fn spotify_url(url: &str) -> Option<Url> {
+    let parsed = Url::parse(url).ok()?;
+    let ours = parsed.scheme() == "https"
+        && parsed.port().is_none()
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && parsed
+            .host_str()
+            .is_some_and(|host| host.ends_with(".spotify.com"));
+    ours.then_some(parsed)
+}
+
 impl SpotifyHttp for RealSpotifyHttp {
-    fn get(&self, url: &str, bearer_token: &str) -> Result<HttpResponse, SpotifyFailure> {
-        let parsed = Url::parse(url).map_err(|_| SpotifyFailure::unsupported())?;
-        if parsed.scheme() != "https" || parsed.host_str() != Some(SPOTIFY_API_HOST) {
-            return Err(SpotifyFailure::unsupported());
+    fn send(&self, request: &HttpRequest, access: &Access) -> Result<HttpResponse, SpotifyFailure> {
+        let url = spotify_url(&request.url).ok_or_else(SpotifyFailure::unsupported)?;
+        let mut builder = match &request.body {
+            Some(body) => self
+                .client
+                .post(url)
+                .header(reqwest::header::CONTENT_TYPE, request.content_type)
+                .body(body.clone()),
+            None => self.client.get(url),
+        }
+        .bearer_auth(&access.bearer_token)
+        .header(reqwest::header::ACCEPT, request.content_type);
+        if let Some(token) = &access.client_token {
+            builder = builder.header("client-token", token);
         }
         self.handle.block_on(async {
-            let mut response = self
-                .client
-                .get(parsed)
-                .bearer_auth(bearer_token)
-                .header(reqwest::header::ACCEPT, "application/json")
-                .send()
-                .await
-                .map_err(|err| {
-                    if err.is_connect() || err.is_timeout() {
-                        SpotifyFailure::offline()
-                    } else {
-                        SpotifyFailure::failed()
-                    }
-                })?;
+            let mut response = builder.send().await.map_err(|err| {
+                if err.is_connect() || err.is_timeout() {
+                    SpotifyFailure::offline()
+                } else {
+                    SpotifyFailure::failed()
+                }
+            })?;
 
             let status = response.status().as_u16();
             let retry_after = response
@@ -337,11 +405,13 @@ impl SpotifyHttp for RealSpotifyHttp {
                 .map(str::to_owned);
 
             let mut body = Vec::new();
-            while let Some(chunk) = response
-                .chunk()
-                .await
-                .map_err(|_| SpotifyFailure::failed())?
-            {
+            while let Some(chunk) = response.chunk().await.map_err(|err| {
+                if err.is_timeout() {
+                    SpotifyFailure::offline()
+                } else {
+                    SpotifyFailure::failed()
+                }
+            })? {
                 if body.len().saturating_add(chunk.len()) > MAX_HTTP_BODY_BYTES {
                     return Err(SpotifyFailure::failed());
                 }
@@ -357,43 +427,90 @@ impl SpotifyHttp for RealSpotifyHttp {
     }
 }
 
-/// Spotify Web API client parameterized by `SpotifyHttp` so search and resolve mapping can be
-/// unit-tested offline.
-#[derive(Clone, Debug)]
+/// Asks Spotify and maps its answers. Parameterized by `SpotifyHttp` so all of it can be tested offline.
+#[derive(Clone)]
 pub struct SpotifyClient<H> {
     http: H,
+    memory: Arc<Memory>,
 }
 
 impl<H: SpotifyHttp> SpotifyClient<H> {
     pub fn new(http: H) -> Self {
-        Self { http }
+        Self {
+            http,
+            memory: Arc::default(),
+        }
     }
 
-    pub fn search(&self, query: &str, bearer_token: &str) -> Result<Vec<Track>, SpotifyFailure> {
+    /// Sends one request, unless the service said to wait. Nothing is sent again on its own after a 429.
+    fn ask(
+        &self,
+        service: Service,
+        request: &HttpRequest,
+        access: &Access,
+    ) -> Result<HttpResponse, SpotifyFailure> {
+        self.memory.may_ask(service, Instant::now())?;
+        let response = self.http.send(request, access)?;
+        if response.status == 429 {
+            let wait = parse_retry_after_ms(response.retry_after.as_deref());
+            return Err(self.memory.limited(service, wait, Instant::now()));
+        }
+        Ok(response)
+    }
+
+    /// Searches songs the way Spotify's apps do, and through the Web API when Spotify does not take that query.
+    pub fn search(&self, query: &str, access: &Access) -> Result<Vec<Track>, SpotifyFailure> {
         let trimmed = validate_query(query)?;
-        let limit = MAX_TRACKS.to_string();
+        if !self.memory.search_refused(Instant::now()) {
+            let request = HttpRequest {
+                url: search::PATHFINDER_URL.to_owned(),
+                body: Some(search::request_body(trimmed)),
+                content_type: JSON,
+            };
+            for attempt in 0..=HOLLOW_RETRIES {
+                if attempt > 0 {
+                    thread::sleep(HOLLOW_WAIT);
+                }
+                let response = self.ask(Service::Search, &request, access)?;
+                match response.status {
+                    200 => {
+                        if let Some(tracks) = search::parse(&response.body)? {
+                            return Ok(tracks);
+                        }
+                    }
+                    400 | 403 | 404 | 412 => {
+                        self.memory.refuse_search(Instant::now());
+                        break;
+                    }
+                    _ => return Err(SpotifyFailure::failed()),
+                }
+            }
+        }
+        self.search_web_api(trimmed, access)
+    }
+
+    fn search_web_api(&self, query: &str, access: &Access) -> Result<Vec<Track>, SpotifyFailure> {
         let url = Url::parse_with_params(
             "https://api.spotify.com/v1/search",
-            [("type", "track"), ("q", trimmed), ("limit", limit.as_str())],
+            [
+                ("type", "track"),
+                ("q", query),
+                ("limit", WEB_API_SEARCH_LIMIT),
+            ],
         )
         .map_err(|_| SpotifyFailure::failed())?;
-
-        let response = self.http.get(url.as_str(), bearer_token)?;
+        let response = self.ask(Service::WebApi, &json_get(url.into()), access)?;
         match response.status {
             200 => parse_search_response(&response.body),
-            429 => Err(SpotifyFailure::rate_limited(parse_retry_after_ms(
-                response.retry_after.as_deref(),
-            ))),
             404 => Err(SpotifyFailure::not_found()),
             _ => Err(SpotifyFailure::failed()),
         }
     }
 
-    pub fn resolve(&self, input: &str, bearer_token: &str) -> Result<Vec<Track>, SpotifyFailure> {
+    pub fn resolve(&self, input: &str, access: &Access) -> Result<Vec<Track>, SpotifyFailure> {
         let track_id = parse_track_id(input).ok_or_else(SpotifyFailure::unsupported)?;
         let url = format!("https://api.spotify.com/v1/tracks/{track_id}");
-
-        let response = self.http.get(&url, bearer_token)?;
+        let response = self.ask(Service::WebApi, &json_get(url), access)?;
         match response.status {
             200 => {
                 let track =
@@ -401,12 +518,59 @@ impl<H: SpotifyHttp> SpotifyClient<H> {
                 Ok(vec![track])
             }
             404 => Err(SpotifyFailure::not_found()),
-            429 => Err(SpotifyFailure::rate_limited(parse_retry_after_ms(
-                response.retry_after.as_deref(),
-            ))),
             _ => Err(SpotifyFailure::failed()),
         }
     }
+
+    /// The page of `spotify:artist:<id>` or `spotify:album:<id>`: one request for the page itself, and one for all its
+    /// songs and releases together. `account` is [`Memory::account`] from when the page was asked for.
+    pub fn page(&self, uri: &str, account: u64, access: &Access) -> Result<Page, SpotifyFailure> {
+        if let Some(page) = self.memory.page(uri, Instant::now()) {
+            return Ok(page);
+        }
+        let outline = pages::outline(uri, &self.metadata(&[uri.to_owned()], access)?, access)?;
+        let wanted = outline.wanted();
+        let details = if wanted.is_empty() {
+            pages::Answers::default()
+        } else {
+            self.metadata(&wanted, access)?
+        };
+        let page = outline.fill(&details, access);
+        self.memory.keep(account, uri, &page, Instant::now());
+        Ok(page)
+    }
+
+    fn metadata(&self, uris: &[String], access: &Access) -> Result<pages::Answers, SpotifyFailure> {
+        let mut url = Url::parse(&access.base_url).map_err(|_| SpotifyFailure::failed())?;
+        url.set_path("/extended-metadata/v0/extended-metadata");
+        url.query_pairs_mut()
+            .append_pair("product", "0")
+            .append_pair("country", &access.country);
+        let request = HttpRequest {
+            url: url.into(),
+            body: Some(pages::request_body(uris)?),
+            content_type: PROTOBUF,
+        };
+        let response = self.ask(Service::Metadata, &request, access)?;
+        match response.status {
+            200 => pages::Answers::parse(&response.body),
+            404 => Err(SpotifyFailure::not_found()),
+            _ => Err(SpotifyFailure::failed()),
+        }
+    }
+}
+
+fn json_get(url: String) -> HttpRequest {
+    HttpRequest {
+        url,
+        body: None,
+        content_type: JSON,
+    }
+}
+
+/// Whether `uri` names a page this add-on has.
+pub fn is_page_uri(uri: &str, kind: &str) -> bool {
+    base62_of(uri, kind).is_some()
 }
 
 /// Validates a search query against `SPEC.md` section 6 rules (`1..=120` trimmed UTF-8 bytes).
@@ -453,6 +617,7 @@ struct ApiTrack {
 
 #[derive(Deserialize)]
 struct ApiArtist {
+    id: Option<String>,
     name: Option<String>,
 }
 
@@ -464,7 +629,7 @@ struct ApiAlbum {
 }
 
 #[derive(Deserialize)]
-struct ApiImage {
+pub(crate) struct ApiImage {
     url: Option<String>,
     width: Option<u32>,
 }
@@ -509,18 +674,10 @@ fn map_api_track(item: ApiTrack) -> Option<Track> {
         return None;
     }
     let title = clean_text(item.name.as_deref()?)?;
-    let artists: Vec<String> = item
-        .artists
-        .into_iter()
-        .filter_map(|artist| artist.name.as_deref().and_then(clean_text))
-        .collect();
-    if artists.is_empty() {
-        return None;
-    }
-    let artist = truncate_utf8(&artists.join(", "), MAX_FIELD_BYTES);
-    if artist.is_empty() {
-        return None;
-    }
+    let (artist, artists) = joined_credits(item.artists.iter().map(|artist| {
+        let uri = artist.id.as_ref().map(|id| format!("spotify:artist:{id}"));
+        (uri, artist.name.as_deref().unwrap_or(""))
+    }))?;
 
     let (album, artwork_url) = match item.album {
         Some(album) => (
@@ -530,10 +687,7 @@ fn map_api_track(item: ApiTrack) -> Option<Track> {
         None => (None, None),
     };
 
-    let duration_ms = item
-        .duration_ms
-        .filter(|ms| (1..=MAX_DURATION_MS).contains(ms))
-        .and_then(|ms| u32::try_from(ms).ok());
+    let duration_ms = item.duration_ms.and_then(sanitize_duration);
 
     Some(Track {
         id: format!("spotify:track:{raw_id}"),
@@ -543,10 +697,39 @@ fn map_api_track(item: ApiTrack) -> Option<Track> {
         duration_ms,
         permalink: Some(format!("https://open.spotify.com/track/{raw_id}")),
         artwork_url,
+        artists,
     })
 }
 
-fn clean_text(raw: &str) -> Option<String> {
+pub(crate) fn sanitize_duration(ms: u64) -> Option<u32> {
+    (1..=MAX_DURATION_MS)
+        .contains(&ms)
+        .then(|| u32::try_from(ms).ok())
+        .flatten()
+}
+
+/// The credit of a song or release from its artists' references and names: all the names as one text, and those that have
+/// a page of their own. `None` without a single name.
+pub(crate) fn joined_credits<'a>(
+    artists: impl Iterator<Item = (Option<String>, &'a str)>,
+) -> Option<(String, Vec<Credit>)> {
+    let named: Vec<(Option<String>, String)> = artists
+        .filter_map(|(uri, name)| Some((uri, clean_text(name)?)))
+        .collect();
+    let names: Vec<&str> = named.iter().map(|(_, name)| name.as_str()).collect();
+    let all = truncate_utf8(&names.join(", "), MAX_FIELD_BYTES);
+    let credits = named
+        .into_iter()
+        .filter_map(|(uri, name)| {
+            let id = uri.filter(|uri| base62_of(uri, "artist").is_some())?;
+            Some(Credit { id, name })
+        })
+        .take(MAX_CREDITS)
+        .collect();
+    (!all.is_empty()).then_some((all, credits))
+}
+
+pub(crate) fn clean_text(raw: &str) -> Option<String> {
     let filtered: String = raw
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
@@ -569,7 +752,7 @@ fn truncate_utf8(input: &str, max_bytes: usize) -> String {
     input[..end].trim_end().to_owned()
 }
 
-fn pick_artwork_url(images: &[ApiImage]) -> Option<String> {
+pub(crate) fn pick_artwork_url(images: &[ApiImage]) -> Option<String> {
     let mut candidates: Vec<(u32, String)> = images
         .iter()
         .filter_map(|img| {
@@ -636,8 +819,63 @@ struct PendingSignIn {
     task: JoinHandle<Option<Session>>,
 }
 
-/// Live runtime coordinating `librespot` `Session`, `login5` token exchange, device sign-in and Spotify Web API
-/// search/resolve for the stdio loop.
+/// The requests that only need the session, each on a thread of its own so that a slow one holds up nothing else.
+#[derive(Clone)]
+pub struct Lookups {
+    client: SpotifyClient<RealSpotifyHttp>,
+    session: Session,
+    handle: tokio::runtime::Handle,
+    account: u64,
+}
+
+impl Lookups {
+    pub fn search(&self, query: &str) -> Result<Vec<Track>, SpotifyFailure> {
+        self.client.search(query, &self.access(false)?)
+    }
+
+    pub fn resolve(&self, url: &str) -> Result<Vec<Track>, SpotifyFailure> {
+        self.client.resolve(url, &self.access(false)?)
+    }
+
+    pub fn page(&self, uri: &str) -> Result<Page, SpotifyFailure> {
+        // Not even a token is asked for while Spotify wants quiet.
+        self.client
+            .memory
+            .may_ask(Service::Metadata, Instant::now())?;
+        self.client.page(uri, self.account, &self.access(true)?)
+    }
+
+    /// The tokens librespot keeps for the session, and with `metadata` also where its metadata service is.
+    fn access(&self, metadata: bool) -> Result<Access, SpotifyFailure> {
+        let ask = async {
+            let token = self.session.login5().auth_token().await;
+            let token = token.map_err(|error| SpotifyFailure::from_librespot(&error))?;
+            let spclient = self.session.spclient();
+            let client_token = tokio::time::timeout(CLIENT_TOKEN_TIMEOUT, spclient.client_token())
+                .await
+                .ok()
+                .and_then(Result::ok);
+            let base_url = if metadata {
+                let found = spclient.base_url().await;
+                found.map_err(|error| SpotifyFailure::from_librespot(&error))?
+            } else {
+                String::new()
+            };
+            Ok(Access {
+                bearer_token: token.access_token,
+                client_token,
+                base_url,
+                country: self.session.country(),
+            })
+        };
+        self.handle
+            .block_on(async { tokio::time::timeout(SESSION_TIMEOUT, ask).await })
+            .map_err(|_| SpotifyFailure::offline())?
+    }
+}
+
+/// Live runtime coordinating `librespot` `Session`, `login5` token exchange, device sign-in and the [`Lookups`] for
+/// the stdio loop.
 pub struct SpotifyRuntime {
     /// Multi-threaded on purpose: the session and the sign-in keep working while the main thread waits for Banana.
     rt: tokio::runtime::Runtime,
@@ -779,22 +1017,24 @@ impl SpotifyRuntime {
         if let Some(session) = self.session.take() {
             session.shutdown();
         }
+        self.client.memory.sign_out();
         self.account.clear_credentials()
     }
 
-    /// Searches Spotify tracks using the signed-in `librespot` session's `login5` bearer token.
-    pub fn search(&mut self, query: &str) -> Result<Vec<Track>, SpotifyFailure> {
-        let trimmed = validate_query(query)?;
-        let token = self.login5_access_token()?;
-        self.client.search(trimmed, &token)
+    /// The page of `uri` when it was loaded a moment ago.
+    pub fn kept_page(&self, uri: &str) -> Option<Page> {
+        self.client.memory.page(uri, Instant::now())
     }
 
-    /// Resolves a Spotify track link or URI using the signed-in `librespot` session's `login5`
-    /// bearer token.
-    pub fn resolve(&mut self, url: &str) -> Result<Vec<Track>, SpotifyFailure> {
-        let _ = parse_track_id(url).ok_or_else(SpotifyFailure::unsupported)?;
-        let token = self.login5_access_token()?;
-        self.client.resolve(url, &token)
+    /// Searches, links and pages for the signed-in session, connecting it first when needed.
+    pub fn lookups(&mut self) -> Result<Lookups, SpotifyFailure> {
+        let session = self.connected_session()?;
+        Ok(Lookups {
+            account: self.client.memory.account(),
+            client: self.client.clone(),
+            session,
+            handle: self.handle(),
+        })
     }
 
     fn cache(&self) -> Result<Cache, SpotifyFailure> {
@@ -835,21 +1075,9 @@ impl SpotifyRuntime {
                 tokio::time::timeout(SESSION_TIMEOUT, session.connect(credentials, false)).await
             })
             .map_err(|_| SpotifyFailure::offline())?
-            .map_err(|_| SpotifyFailure::failed())?;
+            .map_err(|error| SpotifyFailure::from_librespot(&error))?;
         self.replace_session(session.clone());
         Ok(session)
-    }
-
-    fn login5_access_token(&mut self) -> Result<String, SpotifyFailure> {
-        let session = self.connected_session()?;
-        let token = self
-            .rt
-            .block_on(async {
-                tokio::time::timeout(SESSION_TIMEOUT, session.login5().auth_token()).await
-            })
-            .map_err(|_| SpotifyFailure::offline())?
-            .map_err(|_| SpotifyFailure::failed())?;
-        Ok(token.access_token)
     }
 }
 
@@ -857,54 +1085,77 @@ impl SpotifyRuntime {
 mod tests {
     use super::*;
     use std::cell::RefCell;
+    use std::collections::VecDeque;
 
+    /// Answers in the order given and notes what was asked.
+    #[derive(Default)]
     struct FakeHttp {
-        response: Result<HttpResponse, SpotifyFailure>,
-        last_url: RefCell<Option<String>>,
-        last_token: RefCell<Option<String>>,
+        answers: RefCell<VecDeque<Result<HttpResponse, SpotifyFailure>>>,
+        asked: RefCell<Vec<(HttpRequest, String)>>,
     }
 
     impl FakeHttp {
-        fn ok(body: &str) -> Self {
-            Self {
-                response: Ok(HttpResponse {
-                    status: 200,
-                    retry_after: None,
-                    body: body.as_bytes().to_vec(),
-                }),
-                last_url: RefCell::new(None),
-                last_token: RefCell::new(None),
-            }
+        fn then(self, status: u16, body: impl Into<Vec<u8>>) -> Self {
+            self.with(Ok(HttpResponse {
+                status,
+                retry_after: None,
+                body: body.into(),
+            }))
         }
 
-        fn status(status: u16, retry_after: Option<&str>) -> Self {
-            Self {
-                response: Ok(HttpResponse {
-                    status,
-                    retry_after: retry_after.map(str::to_owned),
-                    body: Vec::new(),
-                }),
-                last_url: RefCell::new(None),
-                last_token: RefCell::new(None),
-            }
+        fn limited(self, retry_after: Option<&str>) -> Self {
+            self.with(Ok(HttpResponse {
+                status: 429,
+                retry_after: retry_after.map(str::to_owned),
+                body: Vec::new(),
+            }))
         }
 
-        fn err(failure: SpotifyFailure) -> Self {
-            Self {
-                response: Err(failure),
-                last_url: RefCell::new(None),
-                last_token: RefCell::new(None),
-            }
+        fn with(self, answer: Result<HttpResponse, SpotifyFailure>) -> Self {
+            self.answers.borrow_mut().push_back(answer);
+            self
+        }
+
+        fn urls(&self) -> Vec<String> {
+            let asked = self.asked.borrow();
+            asked
+                .iter()
+                .map(|(request, _)| request.url.clone())
+                .collect()
         }
     }
 
     impl SpotifyHttp for FakeHttp {
-        fn get(&self, url: &str, bearer_token: &str) -> Result<HttpResponse, SpotifyFailure> {
-            *self.last_url.borrow_mut() = Some(url.to_owned());
-            *self.last_token.borrow_mut() = Some(bearer_token.to_owned());
-            self.response.clone()
+        fn send(
+            &self,
+            request: &HttpRequest,
+            access: &Access,
+        ) -> Result<HttpResponse, SpotifyFailure> {
+            self.asked
+                .borrow_mut()
+                .push((request.clone(), access.bearer_token.clone()));
+            let answer = self.answers.borrow_mut().pop_front();
+            answer.unwrap_or_else(|| panic!("nothing more was expected: {}", request.url))
         }
     }
+
+    fn access() -> Access {
+        Access {
+            bearer_token: "made-up".into(),
+            client_token: None,
+            base_url: "https://gew1-spclient.spotify.com:443".into(),
+            country: "PL".into(),
+        }
+    }
+
+    const PATHFINDER_SONG: &str = r#"{"data":{"searchV2":{"tracksV2":{"items":[{"item":{"data":{
+        "uri":"spotify:track:4cOdK2wGLETKBW3PvgPWqT","name":"Song",
+        "artists":{"items":[{"uri":"spotify:artist:0gxyHStUsqpMadRV0Di1Qt","profile":{"name":"Band"}}]}}}}]}}}}"#;
+    const WEB_API_SONG: &str = r#"{"tracks":{"items":[{"id":"4cOdK2wGLETKBW3PvgPWqT","name":"Song",
+        "artists":[{"id":"0gxyHStUsqpMadRV0Di1Qt","name":"Band"}]}]}}"#;
+    const HOLLOW: &str = r#"{"data":{"searchV2":null}}"#;
+    const WEB_API_SEARCH: &str =
+        "https://api.spotify.com/v1/search?type=track&q=daft+punk&limit=10";
 
     #[test]
     fn parses_canonical_spotify_track_links_and_uris_only() {
@@ -967,7 +1218,7 @@ mod tests {
                     {
                         "id": "4cOdK2wGLETKBW3PvgPWqT",
                         "name": "Never Gonna\nGive You Up",
-                        "artists": [{"name": "Rick Astley"}, {"name": "Extra"}],
+                        "artists": [{"id": "0gxyHStUsqpMadRV0Di1Qt", "name": "Rick Astley"}, {"name": "Extra"}],
                         "album": {
                             "name": "Whenever You Need Somebody",
                             "images": [
@@ -1017,6 +1268,10 @@ mod tests {
                 duration_ms: Some(213_573),
                 permalink: Some("https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT".into()),
                 artwork_url: Some("https://i.scdn.co/image/ab67616d00001e02small".into()),
+                artists: vec![Credit {
+                    id: "spotify:artist:0gxyHStUsqpMadRV0Di1Qt".into(),
+                    name: "Rick Astley".into(),
+                }],
             }
         );
 
@@ -1034,72 +1289,168 @@ mod tests {
     }
 
     #[test]
-    fn client_search_and_resolve_validate_inputs_and_map_http_errors() {
-        let ok_http = FakeHttp::ok(
-            r#"{"tracks":{"items":[{"id":"4cOdK2wGLETKBW3PvgPWqT","name":"Song","artists":[{"name":"Band"}]}]}}"#,
-        );
-        let client = SpotifyClient::new(ok_http);
-        let found = client.search("  daft punk ", "tok-123").unwrap();
+    fn search_asks_the_apps_service_first() {
+        let client = SpotifyClient::new(FakeHttp::default().then(200, PATHFINDER_SONG));
+        let found = client.search("  daft punk ", &access()).unwrap();
         assert_eq!(found.len(), 1);
-        assert_eq!(
-            client.http.last_url.borrow().as_deref(),
-            Some("https://api.spotify.com/v1/search?type=track&q=daft+punk&limit=50")
-        );
-        assert_eq!(client.http.last_token.borrow().as_deref(), Some("tok-123"));
+        assert_eq!(found[0].artists.len(), 1);
+        let asked = client.http.asked.borrow();
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].0.url, search::PATHFINDER_URL);
+        assert_eq!(asked[0].0.body, Some(search::request_body("daft punk")));
+        assert_eq!(asked[0].1, "made-up");
 
-        // Blank or overlong query fails before touching HTTP.
-        let untouched = FakeHttp::status(500, None);
-        let c = SpotifyClient::new(untouched);
-        assert_eq!(c.search("   ", "tok"), Err(SpotifyFailure::unsupported()));
-        assert_eq!(
-            c.search(&"a".repeat(MAX_QUERY_BYTES + 1), "tok"),
-            Err(SpotifyFailure::unsupported())
-        );
-        assert_eq!(
-            c.resolve(
-                "https://open.spotify.com/playlist/4cOdK2wGLETKBW3PvgPWqT",
-                "tok"
-            ),
-            Err(SpotifyFailure::unsupported())
-        );
-        assert!(c.http.last_url.borrow().is_none());
+        // A blank or overlong query asks nothing.
+        for bad in ["   ", &"a".repeat(MAX_QUERY_BYTES + 1)] {
+            assert_eq!(
+                client.search(bad, &access()),
+                Err(SpotifyFailure::unsupported())
+            );
+        }
+    }
 
-        // HTTP status mapping.
-        let limited = SpotifyClient::new(FakeHttp::status(429, Some("7")));
+    #[test]
+    fn a_refused_query_falls_back_to_the_web_api_and_is_not_tried_again() {
+        let http = FakeHttp::default()
+            .then(412, "")
+            .then(200, WEB_API_SONG)
+            .then(200, WEB_API_SONG);
+        let client = SpotifyClient::new(http);
+        for _ in 0..2 {
+            let found = client.search("daft punk", &access()).unwrap();
+            assert_eq!(found[0].artists[0].name, "Band");
+        }
         assert_eq!(
-            limited.search("song", "tok"),
+            client.http.urls(),
+            [search::PATHFINDER_URL, WEB_API_SEARCH, WEB_API_SEARCH]
+        );
+    }
+
+    #[test]
+    fn a_hollow_answer_is_asked_for_again() {
+        let http = FakeHttp::default()
+            .then(200, HOLLOW)
+            .then(200, PATHFINDER_SONG);
+        let client = SpotifyClient::new(http);
+        assert_eq!(client.search("daft punk", &access()).unwrap().len(), 1);
+
+        let http = FakeHttp::default()
+            .then(200, HOLLOW)
+            .then(200, HOLLOW)
+            .then(200, HOLLOW)
+            .then(200, WEB_API_SONG);
+        let client = SpotifyClient::new(http);
+        assert_eq!(client.search("daft punk", &access()).unwrap().len(), 1);
+        assert_eq!(client.http.urls()[3], WEB_API_SEARCH);
+    }
+
+    #[test]
+    fn after_a_429_nothing_goes_out_and_no_other_way_is_tried() {
+        let client = SpotifyClient::new(FakeHttp::default().limited(Some("7")));
+        assert_eq!(
+            client.search("song", &access()),
             Err(SpotifyFailure::rate_limited(Some(7_000)))
         );
+        let again = client.search("song", &access()).unwrap_err();
+        assert_eq!(again.code, ErrorCode::RateLimited);
+        assert!(again.retry_after_ms.is_some_and(|ms| ms <= 7_000));
+        assert_eq!(client.http.urls().len(), 1);
+    }
 
-        let missing = SpotifyClient::new(FakeHttp::status(404, None));
+    #[test]
+    fn resolve_validates_links_and_maps_http_errors() {
+        let id = "4cOdK2wGLETKBW3PvgPWqT";
+        let http = FakeHttp::default()
+            .then(
+                200,
+                format!(r#"{{"id":"{id}","name":"Track","artists":[{{"name":"Artist"}}],"duration_ms":180000}}"#),
+            )
+            .then(404, "")
+            .then(500, "")
+            .with(Err(SpotifyFailure::offline()));
+        let client = SpotifyClient::new(http);
+        let link = format!("https://open.spotify.com/track/{id}?si=xyz");
+        let resolved = client.resolve(&link, &access()).unwrap();
+        assert_eq!(resolved[0].id, format!("spotify:track:{id}"));
         assert_eq!(
-            missing.resolve("spotify:track:4cOdK2wGLETKBW3PvgPWqT", "tok"),
+            client.http.urls(),
+            [format!("https://api.spotify.com/v1/tracks/{id}")]
+        );
+        for expected in [
+            SpotifyFailure::not_found(),
+            SpotifyFailure::failed(),
+            SpotifyFailure::offline(),
+        ] {
+            assert_eq!(client.resolve(&link, &access()), Err(expected));
+        }
+        let playlist = format!("https://open.spotify.com/playlist/{id}");
+        assert_eq!(
+            client.resolve(&playlist, &access()),
+            Err(SpotifyFailure::unsupported())
+        );
+    }
+
+    #[test]
+    fn tokens_go_to_spotify_over_https_only() {
+        for good in [
+            search::PATHFINDER_URL,
+            WEB_API_SEARCH,
+            "https://gew1-spclient.spotify.com:443/extended-metadata/v0/extended-metadata",
+        ] {
+            assert!(spotify_url(good).is_some(), "{good}");
+        }
+        for bad in [
+            "http://api.spotify.com/v1/search",
+            "https://spotify.com.evil.test/",
+            "https://evilspotify.com/",
+            "https://api.spotify.com:8443/",
+            "https://user@api.spotify.com/",
+            "file:///C:/x",
+        ] {
+            assert!(spotify_url(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_page_takes_two_requests_and_is_kept_until_sign_out() {
+        use crate::pages::tests::{ALBUM, ARTIST, album_answer, album_songs_answer, artist_answer};
+        let http = FakeHttp::default()
+            .then(200, album_answer())
+            .then(200, album_songs_answer())
+            .then(200, album_answer())
+            .limited(None)
+            .then(404, "");
+        let client = SpotifyClient::new(http);
+        let account = client.memory.account();
+        let page = client.page(ALBUM, account, &access()).unwrap();
+        assert_eq!(client.page(ALBUM, account, &access()), Ok(page));
+        assert_eq!(
+            client.http.urls(),
+            ["https://gew1-spclient.spotify.com/extended-metadata/v0/extended-metadata?product=0&country=PL";
+                2]
+        );
+
+        client.memory.sign_out();
+        let account = client.memory.account();
+        assert_eq!(
+            client.page(ALBUM, account, &access()),
+            Err(SpotifyFailure::rate_limited(Some(30_000)))
+        );
+        // Only the metadata service asked for quiet.
+        assert_eq!(
+            client.page(ARTIST, account, &access()).unwrap_err().code,
+            ErrorCode::RateLimited
+        );
+        assert_eq!(client.http.urls().len(), 4);
+
+        let client = SpotifyClient::new(FakeHttp::default().then(404, ""));
+        assert_eq!(
+            client.page(ARTIST, 0, &access()),
             Err(SpotifyFailure::not_found())
         );
-
-        let offline = SpotifyClient::new(FakeHttp::err(SpotifyFailure::offline()));
-        assert_eq!(
-            offline.search("song", "tok"),
-            Err(SpotifyFailure::offline())
-        );
-
-        // Resolve happy path.
-        let track_http = FakeHttp::ok(
-            r#"{"id":"4cOdK2wGLETKBW3PvgPWqT","name":"Track","artists":[{"name":"Artist"}],"duration_ms":180000}"#,
-        );
-        let resolver = SpotifyClient::new(track_http);
-        let resolved = resolver
-            .resolve(
-                "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT?si=xyz",
-                "tok-9",
-            )
-            .unwrap();
-        assert_eq!(resolved.len(), 1);
-        assert_eq!(resolved[0].id, "spotify:track:4cOdK2wGLETKBW3PvgPWqT");
-        assert_eq!(
-            resolver.http.last_url.borrow().as_deref(),
-            Some("https://api.spotify.com/v1/tracks/4cOdK2wGLETKBW3PvgPWqT")
-        );
+        // An artist without songs or releases needs no second request.
+        let client = SpotifyClient::new(FakeHttp::default().then(200, artist_answer(&[], &[])));
+        assert!(client.page(ARTIST, 0, &access()).is_ok());
     }
 
     /// A waiting sign-in is shown until it ends, and signing out drops it.
@@ -1167,18 +1518,11 @@ mod tests {
             .handle()
             .block_on(async { tokio::time::sleep(Duration::from_millis(1)).await });
 
-        // Validation errors return Unsupported even when signed out.
-        assert_eq!(runtime.search("   "), Err(SpotifyFailure::unsupported()));
+        // Signed out there is no session to ask with.
+        assert_eq!(runtime.lookups().err(), Some(SpotifyFailure::failed()));
         assert_eq!(
-            runtime.resolve("https://example.com/track/4cOdK2wGLETKBW3PvgPWqT"),
-            Err(SpotifyFailure::unsupported())
-        );
-
-        // Valid signed-out requests fail honestly without a token.
-        assert_eq!(runtime.search("test"), Err(SpotifyFailure::failed()));
-        assert_eq!(
-            runtime.resolve("spotify:track:4cOdK2wGLETKBW3PvgPWqT"),
-            Err(SpotifyFailure::failed())
+            runtime.kept_page("spotify:artist:0gxyHStUsqpMadRV0Di1Qt"),
+            None
         );
 
         let _ = fs::remove_dir_all(&dir);

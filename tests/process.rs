@@ -6,7 +6,7 @@ use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
-const HELLO_REPLY: &str = r#"{"type":"hello","protocol":1,"capabilities":["search","resolve","account","play"],"name":"Spotify (unofficial)"}"#;
+const HELLO_REPLY: &str = r#"{"type":"hello","protocol":1,"capabilities":["search","resolve","browse","account","play"],"name":"Spotify (unofficial)"}"#;
 
 fn start(data_dir: &Path) -> Child {
     Command::new(env!("CARGO_BIN_EXE_banana-spotify"))
@@ -117,6 +117,44 @@ fn hello_account_search_resolve_and_shutdown_round_trip_cleanly() {
         recv(&mut stdout),
         r#"{"type":"error","id":7,"code":"failed"}"#
     );
+
+    // Pages: only Spotify's own references are taken, and signed out there is nothing to ask with.
+    for (id, kind, target, code) in [
+        (8, "artist", "spotify:artist:short", "unsupported"),
+        (
+            9,
+            "artist",
+            "spotify:album:4aawyAB9vmqN3uQ7FjRGTy",
+            "unsupported",
+        ),
+        (
+            10,
+            "collection",
+            "spotify:artist:0OdUWJ0sBjDrqHygGUXeCF",
+            "unsupported",
+        ),
+        (
+            11,
+            "artist",
+            "spotify:artist:0OdUWJ0sBjDrqHygGUXeCF",
+            "failed",
+        ),
+        (
+            12,
+            "collection",
+            "spotify:album:4aawyAB9vmqN3uQ7FjRGTy",
+            "failed",
+        ),
+    ] {
+        send(
+            &mut stdin,
+            &format!(r#"{{"type":"{kind}","id":{id},"ref":"{target}"}}"#),
+        );
+        assert_eq!(
+            recv(&mut stdout),
+            format!(r#"{{"type":"error","id":{id},"code":"{code}"}}"#)
+        );
+    }
 
     send(&mut stdin, r#"{"type":"shutdown"}"#);
     drop(stdin);
