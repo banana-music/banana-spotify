@@ -4,12 +4,12 @@
   "name": "Spotify (unofficial)",
   "version": "0.1.0",
   "kind": "provider",
-  "description": "Connects Banana to Spotify through librespot with your Premium account.",
+  "description": "Searches Spotify and plays it through librespot with your Premium account.",
   "disclaimer": "Using this code to connect to Spotify is probably forbidden by them and can get your account limited or banned. Needs Spotify Premium. Use at your own risk.",
   "homepage": "https://github.com/banana-music/banana-spotify",
   "provider": {
     "source": "spotify",
     "executable": "bin/banana-spotify.exe",
-    "capabilities": ["account"]
+    "capabilities": ["search", "resolve", "account"]
   }
 }

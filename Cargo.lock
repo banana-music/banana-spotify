@@ -107,8 +107,10 @@ dependencies = [
  "librespot-core",
  "librespot-oauth",
  "librespot-playback",
+ "reqwest",
  "serde",
  "serde_json",
+ "tokio",
  "url",
 ]
 

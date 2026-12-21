@@ -1,13 +1,12 @@
-//! Spawns the built `banana-spotify` executable and verifies the stdio handshake, account status
-//! and sign-out against a throwaway `BANANA_ADDON_DATA` directory, clean shutdown, EOF exit, and
-//! malformed frame refusal.
+//! Spawns the built `banana-spotify` executable and verifies the stdio handshake, account status,
+//! sign-in and sign-out, search/resolve input checks and signed-out behavior against a throwaway
+//! `BANANA_ADDON_DATA` directory, clean shutdown, EOF exit, and malformed frame refusal.
 
 use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
-const HELLO_REPLY: &str =
-    r#"{"type":"hello","protocol":1,"capabilities":["account"],"name":"Spotify (unofficial)"}"#;
+const HELLO_REPLY: &str = r#"{"type":"hello","protocol":1,"capabilities":["search","resolve","account"],"name":"Spotify (unofficial)"}"#;
 
 fn start(data_dir: &Path) -> Child {
     Command::new(env!("CARGO_BIN_EXE_banana-spotify"))
@@ -43,7 +42,7 @@ fn rest(stdout: &mut ChildStdout) -> Vec<u8> {
 }
 
 #[test]
-fn hello_account_status_and_shutdown_round_trip_cleanly() {
+fn hello_account_search_resolve_and_shutdown_round_trip_cleanly() {
     let dir = std::env::temp_dir().join(format!("banana-spotify-proc-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -64,10 +63,51 @@ fn hello_account_status_and_shutdown_round_trip_cleanly() {
         r#"{"type":"account","id":1,"signedIn":false,"needs":"premium"}"#
     );
 
-    send(&mut stdin, r#"{"type":"search","id":2,"query":"test"}"#);
+    send(&mut stdin, r#"{"type":"account","id":2,"action":"signIn"}"#);
     assert_eq!(
         recv(&mut stdout),
         r#"{"type":"error","id":2,"code":"unsupported"}"#
+    );
+
+    send(
+        &mut stdin,
+        r#"{"type":"account","id":3,"action":"signOut"}"#,
+    );
+    assert_eq!(
+        recv(&mut stdout),
+        r#"{"type":"account","id":3,"signedIn":false,"needs":"premium"}"#
+    );
+
+    // Invalid inputs return unsupported even when signed out.
+    send(&mut stdin, r#"{"type":"search","id":4,"query":"   "}"#);
+    assert_eq!(
+        recv(&mut stdout),
+        r#"{"type":"error","id":4,"code":"unsupported"}"#
+    );
+
+    send(
+        &mut stdin,
+        r#"{"type":"resolve","id":5,"url":"https://open.spotify.com/playlist/4cOdK2wGLETKBW3PvgPWqT"}"#,
+    );
+    assert_eq!(
+        recv(&mut stdout),
+        r#"{"type":"error","id":5,"code":"unsupported"}"#
+    );
+
+    // Valid requests when signed out fail cleanly without panicking or hanging.
+    send(&mut stdin, r#"{"type":"search","id":6,"query":"test"}"#);
+    assert_eq!(
+        recv(&mut stdout),
+        r#"{"type":"error","id":6,"code":"failed"}"#
+    );
+
+    send(
+        &mut stdin,
+        r#"{"type":"resolve","id":7,"url":"https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT"}"#,
+    );
+    assert_eq!(
+        recv(&mut stdout),
+        r#"{"type":"error","id":7,"code":"failed"}"#
     );
 
     send(&mut stdin, r#"{"type":"shutdown"}"#);

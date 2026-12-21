@@ -14,8 +14,8 @@ pub const MAX_FROM_ADDON: usize = 1024 * 1024;
 pub const MAX_TRACKS: usize = 50;
 pub const MAX_QUERY_BYTES: usize = 120;
 pub const MAX_URL_BYTES: usize = 500;
-/// Capabilities declared honestly in Phase 1 (target manifest adds `search`, `resolve`, `play`).
-pub const CAPABILITIES: [&str; 1] = ["account"];
+/// Capabilities declared honestly in Phase 2 (`play` waits for Step 2 host playback frames).
+pub const CAPABILITIES: [&str; 3] = ["search", "resolve", "account"];
 
 /// Banana to the add-on.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]

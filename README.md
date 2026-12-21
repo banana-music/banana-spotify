@@ -4,32 +4,34 @@ Using this code to connect to Spotify is probably forbidden by them and can get 
 
 An optional add-on for [Banana](https://github.com/banana-music/banana) that connects Banana to Spotify through `librespot` using your own Spotify Premium account. It is unofficial, not endorsed by Spotify, and stays off until you turn it on in Banana's Settings.
 
-This repository is in Phase 1 (feasibility spike and protocol scaffold). `addon.json` currently declares only `["account"]`. Target capabilities once live sign-in, search, resolve, and host playback land are `["search", "resolve", "account", "play"]`.
+`addon.json` currently declares `["search", "resolve", "account"]`. The `librespot-playback` controller is already implemented and tested offline in `src/playback.rs`, and `play` will be added to `addon.json` once Banana's host protocol defines the Step 2 playback frames.
+
+## Current status (Phase 2)
+
+- **Account (`status`, `signIn`, `signOut`)**: checks and clears reusable `librespot` credentials strictly inside `BANANA_ADDON_DATA` (`credentials/credentials.json` and `audio/`). `signOut` shuts down any active session and removes the stored credentials file. `signIn` reconnects cached credentials when present and returns `unsupported` when signed out until the host protocol can show an OAuth device code or browser link (see host protocol gaps below). `librespot-oauth` device authorization helpers (`begin_device_auth` / `complete_device_auth`) are ready to wire once that host field lands.
+- **Search and resolve**: uses the signed-in `librespot` session's `login5` bearer token (`Session::login5().auth_token()`) to query `api.spotify.com/v1/search?type=track` and `api.spotify.com/v1/tracks/{id}` with zero Spotify developer app keys from Banana. Maps results to Banana's `Track` contract, dropping tracks without a valid base62 id, title, or artist, stripping control characters, restricting artwork to `https://i.scdn.co` or `https://mosaic.scdn.co`, deduplicating by id, and capping results at 50.
+- **Playback controller (`src/playback.rs`)**: wraps `librespot-playback` (`Player` + `rodio` sink + `SoftMixer`) for `play`, `pause`, `resume`, `stop`, `seek`, `set_volume`, and mapped playback events (`playing`, `paused`, `stopped`, `ended`, `positionMs`, `durationMs`). Held back from `addon.json` until the host defines the playback wire frames.
+
+## Host protocol gaps needed before end-to-end Spotify use
+
+These are intentionally documented here instead of guessing wire shapes (the host uses `deny_unknown_fields` on every frame):
+
+1. **Interactive sign-in hand-off (`account` `signIn`)**: `AddonMessage::Account` only carries `{ id, signedIn, display?, needs? }` with `needs: "premium"`. Inside a Windows AppContainer with only `internetClient`, the add-on cannot launch the user's browser or reliably accept a loopback OAuth redirect. Smallest protocol addition: add optional `authUrl` (HTTPS string) and `userCode` (short string) fields to `AddonMessage::Account` (or a small `accountAuth { id, url, code? }` message) so Banana can display the code and open the Spotify verification URL while the add-on polls outbound HTTPS via `librespot-oauth` `DeviceAuthClient`.
+2. **Step 2 playback frames**: `HostMessage` currently has only `hello`, `search`, `resolve`, `account`, and `shutdown`. Add `play { id, trackId, positionMs? }`, `pause { id }`, `resume { id }`, `stop { id }`, `seek { id, positionMs }`, `volume { id, percent }`, and add-on `playback { state, positionMs, durationMs? }` events so `src/playback.rs` can be wired into stdio and `play` added to `addon.json`.
+3. **Non-SoundCloud track identity**: Banana's host track mapper currently accepts only `source == "soundcloud"` and drops other sources until `TrackIdentity::Addon { source, id }` lands.
 
 ## Phase 1 spike findings (2026-12-21)
 
-### 1. librespot on Windows x64 (Rust 1.97.1)
-
-- **crates.io `0.8.0` (10 Nov 2025) does not compile with a fresh lockfile**: `librespot-core 0.8.0`'s build script fails because `vergen 9.1.0` pulls `vergen-lib 9.1.0` while `vergen-gitcl 1.0.8` still expects `vergen-lib 0.1.6`.
-- **`librespot` `dev` at commit `15e02e86c72d96dd39d548e3749f00abe39ffdde` compiles cleanly on Windows x64**: we pull only `librespot-core`, `librespot-oauth`, and `librespot-playback` with `default-features = false`, `rustls-tls-webpki-roots`, and `rodio-backend`. Connect CLI and discovery crates are left out.
-- **Auth and credential storage design**: `librespot-oauth` handles OAuth2 PKCE sign-in without Banana ever seeing a password. Reusable credentials (`credentials.json`) and optional audio cache files stay strictly under `BANANA_ADDON_DATA` (`credentials/` and `audio/`). `account` `signOut` deletes the stored credentials file.
-
-### 2. Windows audio output
-
-- **Works in a normal Windows process**: `librespot_playback::audio_backend::find(Some("rodio"))` (`rodio 0.21.1` on `cpal 0.16.0` / WASAPI) initialized `AudioFormat::F32`, wrote a 120 ms 440 Hz stereo sine tone, played it, and stopped cleanly.
-- **Untested**: audio output from inside a Windows AppContainer (`Banana.Addon.spotify-librespot` with only `internetClient`). This must be tested once the host AppContainer runner is ready. If AppContainer audio fails, the fallback in Banana's spec requires approval before building around it.
-
-### 3. Search and link resolve without Spotify developer app keys
-
-- `https://open.spotify.com/get_access_token?reason=transport&productType=web_player` returns **403 URL Blocked**.
-- `https://open.spotify.com/api/token?reason=init&productType=web-player` returns **400 Unauthorized request** (Spotify requires rotating TOTP parameters and blocks unauthenticated scraping).
-- `https://open.spotify.com/oembed?url=https://open.spotify.com/track/<id>` returns **200 OK**, but omits the artist name, so it cannot satisfy Banana's required artist credit.
-- **Fallback design (no developer keys from Banana)**: once the user signs in with Spotify Premium through `librespot`, use the signed-in session's `login5` token (`Session::login5().auth_token(...)`) to query `api.spotify.com/v1/search` and `api.spotify.com/v1/tracks/{id}`. Unauthenticated search is not claimed.
+- **crates.io `librespot 0.8.0` does not compile on a fresh lockfile** (`vergen 9.1.0` / `vergen-lib` mismatch). Pinned `librespot` `dev` at commit `15e02e86c72d96dd39d548e3749f00abe39ffdde` compiles cleanly on Windows x64 (Rust 1.97.1) using only `librespot-core`, `librespot-oauth`, and `librespot-playback` (`rustls-tls-webpki-roots`, `rodio-backend`, no Connect or discovery crates).
+- **Normal-process Windows audio works**: `rodio 0.21.1` on `cpal 0.16.0` / WASAPI played a 120 ms 440 Hz tone cleanly.
+- **Anonymous Spotify web tokens are blocked**: `open.spotify.com/get_access_token` returns 403, `open.spotify.com/api/token` returns 400, and `oembed` omits the artist name. Signed-in `librespot` `login5` tokens avoid developer keys completely.
 
 ## What is untested
 
-- Live Spotify Premium OAuth sign-in, session connection, track decryption, and real audio streaming (needs a live Premium account on a local machine).
-- Audio output and loopback OAuth redirect inside a Windows AppContainer.
+- Live Spotify Premium OAuth sign-in (including whether Spotify accepts device-code authorization on `librespot`'s default client ID or requires PKCE with host-assisted browser redirect).
+- Live `login5` token exchange against `api.spotify.com/v1/search` and `v1/tracks/{id}`.
+- Live track decryption and audio streaming with a real Spotify Premium account.
+- Audio output from inside a Windows AppContainer (`Banana.Addon.spotify-librespot` with only `internetClient`).
 
 ## Build and test
 

@@ -7,7 +7,7 @@ use banana_spotify::protocol::{
     AccountAction, AccountNeed, AddonMessage, CAPABILITIES, ErrorCode, FrameError, FrameReader,
     HostMessage, MAX_TO_ADDON, PROTOCOL, decode_host, encode_frame, write_frame,
 };
-use banana_spotify::spotify::AccountStore;
+use banana_spotify::spotify::{SpotifyFailure, SpotifyRuntime};
 use std::io::{self, BufReader, BufWriter, Write};
 use std::process::ExitCode;
 
@@ -48,7 +48,7 @@ fn run() -> Result<(), String> {
     };
     send(&mut writer, &hello)?;
 
-    let account = AccountStore::from_env();
+    let mut runtime = SpotifyRuntime::from_env()?;
     loop {
         let Some(frame) = reader.next_frame().map_err(read_error)? else {
             return Ok(());
@@ -57,36 +57,32 @@ fn run() -> Result<(), String> {
         let answer = match message {
             HostMessage::Shutdown => return Ok(()),
             HostMessage::Hello { .. } => return Err("duplicate hello".into()),
-            HostMessage::Account { id, action } => handle_account(&account, id, action),
-            HostMessage::Search { id, .. } | HostMessage::Resolve { id, .. } => {
-                AddonMessage::Error {
-                    id,
-                    code: ErrorCode::Unsupported,
-                    retry_after_ms: None,
-                }
-            }
+            HostMessage::Account { id, action } => handle_account(&mut runtime, id, action),
+            HostMessage::Search { id, query } => match runtime.search(&query) {
+                Ok(tracks) => AddonMessage::Results { id, tracks },
+                Err(failure) => error_reply(id, failure),
+            },
+            HostMessage::Resolve { id, url } => match runtime.resolve(&url) {
+                Ok(tracks) => AddonMessage::Results { id, tracks },
+                Err(failure) => error_reply(id, failure),
+            },
         };
         send(&mut writer, &answer)?;
     }
 }
 
-fn handle_account(account: &AccountStore, id: u32, action: AccountAction) -> AddonMessage {
+fn handle_account(runtime: &mut SpotifyRuntime, id: u32, action: AccountAction) -> AddonMessage {
     match action {
-        AccountAction::Status => match account.cached_username() {
-            Some(display) => AddonMessage::Account {
+        AccountAction::Status => {
+            let (signed_in, display) = runtime.account_status();
+            AddonMessage::Account {
                 id,
-                signed_in: true,
-                display: Some(display),
-                needs: None,
-            },
-            None => AddonMessage::Account {
-                id,
-                signed_in: false,
-                display: None,
-                needs: Some(AccountNeed::Premium),
-            },
-        },
-        AccountAction::SignOut => match account.clear_credentials() {
+                signed_in,
+                display,
+                needs: (!signed_in).then_some(AccountNeed::Premium),
+            }
+        }
+        AccountAction::SignOut => match runtime.sign_out() {
             Ok(()) => AddonMessage::Account {
                 id,
                 signed_in: false,
@@ -99,11 +95,23 @@ fn handle_account(account: &AccountStore, id: u32, action: AccountAction) -> Add
                 retry_after_ms: None,
             },
         },
-        AccountAction::SignIn => AddonMessage::Error {
-            id,
-            code: ErrorCode::Unsupported,
-            retry_after_ms: None,
+        AccountAction::SignIn => match runtime.sign_in() {
+            Ok(display) => AddonMessage::Account {
+                id,
+                signed_in: true,
+                display,
+                needs: None,
+            },
+            Err(failure) => error_reply(id, failure),
         },
+    }
+}
+
+fn error_reply(id: u32, failure: SpotifyFailure) -> AddonMessage {
+    AddonMessage::Error {
+        id,
+        code: failure.code,
+        retry_after_ms: failure.retry_after_ms,
     }
 }
 
