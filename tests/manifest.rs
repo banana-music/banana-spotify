@@ -78,4 +78,28 @@ fn readme_leads_with_disclaimer_and_contains_no_dashes_or_connect_crates() {
     for needle in ["cargo fmt", "cargo clippy", "cargo test", "windows-latest"] {
         assert!(ci.contains(needle), "CI runs {needle}");
     }
+    let release = include_str!("../.github/workflows/release.yml");
+    for needle in [
+        "v*",
+        "windows-latest",
+        "cargo build --release --locked",
+        "banana-spotify.exe",
+        "addon.json",
+        "banana-addon.json",
+        "banana-addon.json.sig",
+        "BANANA_ADDON_SIGNING_KEY",
+        "gh release create",
+    ] {
+        assert!(
+            release.contains(needle),
+            "release workflow includes {needle}"
+        );
+    }
+    for file in [
+        "scripts/make-release.ps1",
+        "tools/make-index.mjs",
+        "tools/sign-index.mjs",
+    ] {
+        assert!(Path::new(file).is_file(), "release helper exists: {file}");
+    }
 }

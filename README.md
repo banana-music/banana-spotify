@@ -42,3 +42,10 @@ cargo fmt --all --check
 cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
 ```
+
+## Releases
+
+Push a tag matching `v<version>` (for example `v0.1.0`). `.github/workflows/release.yml` runs on `windows-latest`, builds `banana-spotify.exe` in release mode, stages `bin/banana-spotify.exe` and `addon.json`, writes `banana-addon.json` (failing if the tag does not match `addon.json`'s `version`), signs the exact index bytes into `banana-addon.json.sig`, and uploads those four files as a GitHub release (no zip archive).
+
+- **Signing key format**: the workflow reads repo secret `BANANA_ADDON_SIGNING_KEY`, which holds the 32-byte Ed25519 private seed encoded as either 64 hex characters or base64. The same key format is used across Banana's official add-on repos; the matching public key lives in the main Banana repo.
+- **Local dry run**: run `powershell -File scripts/make-release.ps1` (optionally with `BANANA_ADDON_SIGNING_KEY` set to a throwaway test seed). Output lands in `dist/` (gitignored) and nothing is uploaded.
