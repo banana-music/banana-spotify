@@ -23,11 +23,11 @@ An optional add-on for [Banana](https://github.com/banana-music/banana) that con
 
 Once a release is published:
 
-1. In Banana, open Settings, then Add-ons.
+1. In Banana, open Settings (the Accounts tab), then the Add-ons group.
 2. Find Spotify (unofficial) and press Install.
 3. Turn it on. Newly installed add-ons start off.
 
-Until a release is published, Banana shows this add-on as not published. To remove it after installing, press Uninstall on the same card; that also deletes its data folder, including your sign-in.
+Before a release is published, the card shows Not installed with Install, and "Not published yet." appears only after you press Install. To remove it after installing, press Uninstall and then Confirm uninstall on the same card; that also deletes its data folder, including your sign-in.
 
 ## For developers
 
@@ -70,6 +70,7 @@ Building requires Rust with the MSVC toolchain on Windows x64 (`rust-toolchain.t
 cargo fmt --all --check
 cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
+node --test tools/release-tools.test.mjs
 ```
 
 ## Releases
