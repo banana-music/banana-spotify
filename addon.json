@@ -4,12 +4,12 @@
   "name": "Spotify (unofficial)",
   "version": "0.1.0",
   "kind": "provider",
-  "description": "Searches Spotify with your Premium account.",
+  "description": "Searches and plays Spotify with your Premium account.",
   "disclaimer": "Unofficial. Needs Spotify Premium. Your account could be limited or banned.",
   "homepage": "https://github.com/banana-music/banana-spotify",
   "provider": {
     "source": "spotify",
     "executable": "bin/banana-spotify.exe",
-    "capabilities": ["search", "resolve", "account"]
+    "capabilities": ["search", "resolve", "account", "play"]
   }
 }

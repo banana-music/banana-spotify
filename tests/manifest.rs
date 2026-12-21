@@ -20,7 +20,7 @@ fn keys_of(value: &Value) -> BTreeSet<&str> {
 }
 
 #[test]
-fn manifest_matches_host_rules_and_honest_phase2_capabilities() {
+fn manifest_matches_host_rules_and_declared_capabilities() {
     assert!(MANIFEST.len() <= 16 * 1024);
     let value: Value = serde_json::from_str(MANIFEST).expect("valid JSON");
     assert_eq!(
@@ -63,7 +63,7 @@ fn manifest_matches_host_rules_and_honest_phase2_capabilities() {
     );
     assert_eq!(
         provider["capabilities"],
-        serde_json::json!(["search", "resolve", "account"])
+        serde_json::json!(["search", "resolve", "account", "play"])
     );
     assert!(CARGO.contains("version = \"0.1.0\""));
     assert!(CARGO.contains("name = \"banana-spotify\""));

@@ -1,43 +1,31 @@
 //! `librespot-playback` controller for Spotify Premium audio output.
 //!
-//! Implements `play`, `pause`, `resume`, `stop`, `seek`, `volume`, and `PlayerEvent` mapping to
-//! Banana's SPEC section 6 playback states (`playing`, `paused`, `ended`, `failed`). Host wire
-//! frames for playback are not yet defined in host PR #168, so this module is compiled and tested
-//! offline now and will be wired into `src/main.rs` once Step 2 lands on the host side.
+//! Banana names every play with an id and sends `play`, `pause`, `resume`, `stop`, `seek` and `volume` for it. What the
+//! `librespot` player does comes back as `playback` messages with that id (`docs/addons.md` in the host repository).
 
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread;
+use std::time::Duration;
 
 use librespot_core::{Session, SpotifyUri};
 use librespot_playback::{
     audio_backend,
     config::{AudioFormat, PlayerConfig},
     mixer::{Mixer, MixerConfig, softmixer::SoftMixer},
-    player::{Player, PlayerEvent, PlayerEventChannel},
+    player::{Player, PlayerEvent},
 };
-use serde::Serialize;
+use tokio::runtime::Handle;
 
-use crate::protocol::ErrorCode;
+use crate::protocol::{AddonMessage, ErrorCode, MAX_DURATION_MS, PlaybackState};
 use crate::spotify::parse_track_id;
 
-/// Playback states specified in SPEC section 6.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub enum PlaybackState {
-    Playing,
-    Paused,
-    Ended,
-    Failed,
-}
+/// How often the player reports where it is while a track plays.
+const POSITION_INTERVAL: Duration = Duration::from_secs(1);
 
-/// Normalized playback event ready to emit once Step 2 host wire frames exist.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PlaybackEvent {
-    pub state: PlaybackState,
-    pub position_ms: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub duration_ms: Option<u32>,
-}
+/// Where `playback` messages go.
+pub type Events = Arc<dyn Fn(AddonMessage) + Send + Sync>;
 
 /// Converts a 0..=100 percentage to `librespot`'s 0..=65535 mixer scale.
 pub fn volume_percent_to_u16(percent: u8) -> u16 {
@@ -45,89 +33,355 @@ pub fn volume_percent_to_u16(percent: u8) -> u16 {
     u16::try_from((clamped * u32::from(u16::MAX) + 50) / 100).unwrap_or(u16::MAX)
 }
 
-/// Maps a `librespot` [`PlayerEvent`] into Banana's SPEC section 6 playback event, if applicable.
-pub fn map_player_event(event: &PlayerEvent) -> Option<PlaybackEvent> {
-    match event {
-        PlayerEvent::Playing { position_ms, .. } => Some(PlaybackEvent {
-            state: PlaybackState::Playing,
-            position_ms: *position_ms,
-            duration_ms: None,
-        }),
-        PlayerEvent::Paused { position_ms, .. } => Some(PlaybackEvent {
-            state: PlaybackState::Paused,
-            position_ms: *position_ms,
-            duration_ms: None,
-        }),
-        PlayerEvent::EndOfTrack { .. } => Some(PlaybackEvent {
-            state: PlaybackState::Ended,
-            position_ms: 0,
-            duration_ms: None,
-        }),
-        PlayerEvent::Unavailable { .. } => Some(PlaybackEvent {
+/// Matches `librespot` player events to Banana's play ids.
+///
+/// `librespot` numbers each load itself and announces the number before anything else about that load, in the order
+/// the loads were asked for. An event for any load but the newest one Banana asked for says nothing.
+#[derive(Debug, Default)]
+pub struct PlayTracker {
+    /// The play Banana asked for last, until it is stopped.
+    current: Option<u32>,
+    /// Plays `librespot` has not numbered yet, oldest first.
+    loads: VecDeque<u32>,
+    /// The newest numbered load: `librespot`'s number and Banana's play id.
+    numbered: Option<(u64, u32)>,
+    duration: Option<(SpotifyUri, u32)>,
+    playing: bool,
+    /// The player's thread ended because it could not open the audio output.
+    broken: bool,
+}
+
+impl PlayTracker {
+    pub fn loaded(&mut self, id: u32) {
+        self.current = Some(id);
+        self.loads.push_back(id);
+    }
+
+    pub fn stopped(&mut self) {
+        self.current = None;
+    }
+
+    pub fn current(&self) -> Option<u32> {
+        self.current
+    }
+
+    pub fn is_broken(&self) -> bool {
+        self.broken
+    }
+
+    /// The player cannot open the audio output and will not play anything. Returns the `failed` message for the play
+    /// that is waiting on it, if there is one; a play asked for later finds `is_broken` instead.
+    pub fn sink_failed(&mut self) -> Option<AddonMessage> {
+        self.broken = true;
+        let id = self.current.take()?;
+        Some(AddonMessage::Playback {
+            id,
             state: PlaybackState::Failed,
             position_ms: 0,
             duration_ms: None,
-        }),
-        PlayerEvent::TrackChanged { audio_item } => Some(PlaybackEvent {
-            state: PlaybackState::Playing,
-            position_ms: 0,
-            duration_ms: Some(audio_item.duration_ms),
-        }),
-        _ => None,
+        })
+    }
+
+    /// The `playback` message for one player event, if it says something about the current play.
+    pub fn event(&mut self, event: &PlayerEvent) -> Option<AddonMessage> {
+        use PlaybackState::{Ended, Failed, Paused, Playing};
+        let (state, request, track, position_ms) = match event {
+            PlayerEvent::PlayRequestIdChanged { play_request_id } => {
+                // The player announces the same number again when it reloads a track to seek in it.
+                if self.numbered.map(|(number, _)| number) != Some(*play_request_id)
+                    && let Some(id) = self.loads.pop_front()
+                {
+                    self.numbered = Some((*play_request_id, id));
+                }
+                return None;
+            }
+            PlayerEvent::TrackChanged { audio_item } => {
+                self.duration = Some((audio_item.track_id.clone(), audio_item.duration_ms));
+                return None;
+            }
+            PlayerEvent::Playing {
+                play_request_id,
+                track_id,
+                position_ms,
+            }
+            | PlayerEvent::PositionChanged {
+                play_request_id,
+                track_id,
+                position_ms,
+            }
+            | PlayerEvent::PositionCorrection {
+                play_request_id,
+                track_id,
+                position_ms,
+            } => (Playing, *play_request_id, track_id, *position_ms),
+            PlayerEvent::Paused {
+                play_request_id,
+                track_id,
+                position_ms,
+            } => (Paused, *play_request_id, track_id, *position_ms),
+            PlayerEvent::Seeked {
+                play_request_id,
+                track_id,
+                position_ms,
+            } => (
+                if self.playing { Playing } else { Paused },
+                *play_request_id,
+                track_id,
+                *position_ms,
+            ),
+            PlayerEvent::EndOfTrack {
+                play_request_id,
+                track_id,
+            } => (Ended, *play_request_id, track_id, 0),
+            PlayerEvent::Unavailable {
+                play_request_id,
+                track_id,
+            } => (Failed, *play_request_id, track_id, 0),
+            _ => return None,
+        };
+        let (number, id) = self.numbered?;
+        if number != request || self.current != Some(id) {
+            return None;
+        }
+        self.playing = state == Playing;
+        let duration_ms = self
+            .duration
+            .as_ref()
+            .filter(|(known, _)| known == track)
+            .map(|(_, duration)| (*duration).min(MAX_DURATION_MS));
+        Some(AddonMessage::Playback {
+            id,
+            state,
+            position_ms: position_ms.min(MAX_DURATION_MS),
+            duration_ms,
+        })
     }
 }
 
-/// Live `librespot` player backed by the `rodio` local audio sink and `SoftMixer`.
-pub struct SpotifyPlayer {
-    player: Arc<Player>,
-    mixer: Arc<SoftMixer>,
+fn lock(tracker: &Mutex<PlayTracker>) -> MutexGuard<'_, PlayTracker> {
+    tracker.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-impl SpotifyPlayer {
-    /// Initializes a `librespot` player on `session` using the `rodio` backend.
-    pub fn new(session: Session) -> Result<Self, ErrorCode> {
+/// A `librespot` player on one session, with the `rodio` sink and `SoftMixer`.
+struct Output {
+    session_id: String,
+    player: Arc<Player>,
+    mixer: Arc<SoftMixer>,
+    tracker: Arc<Mutex<PlayTracker>>,
+}
+
+impl Output {
+    fn new(session: Session, runtime: &Handle, events: Events) -> Result<Self, ErrorCode> {
         let backend = audio_backend::find(Some("rodio".to_owned())).ok_or(ErrorCode::Failed)?;
         let mixer =
             Arc::new(SoftMixer::open(MixerConfig::default()).map_err(|_| ErrorCode::Failed)?);
-        let player = Player::new(
-            PlayerConfig::default(),
-            session,
-            mixer.get_soft_volume(),
-            move || backend(None, AudioFormat::default()),
-        );
-        Ok(Self { player, mixer })
+        let config = PlayerConfig {
+            position_update_interval: Some(POSITION_INTERVAL),
+            ..PlayerConfig::default()
+        };
+        let session_id = session.session_id();
+        let tracker = Arc::new(Mutex::new(PlayTracker::default()));
+        let on_sink = Arc::clone(&tracker);
+        let on_sink_events = Arc::clone(&events);
+        let player = Player::new(config, session, mixer.get_soft_volume(), move || {
+            // The `rodio` sink panics when there is no usable output device, and the player's thread ends with it. Say
+            // so before it does: otherwise the play would wait for Banana's answer limit with nothing to show.
+            match catch_unwind(AssertUnwindSafe(|| backend(None, AudioFormat::default()))) {
+                Ok(sink) => sink,
+                Err(panic) => {
+                    let message = lock(&on_sink).sink_failed();
+                    if let Some(message) = message {
+                        on_sink_events(message);
+                    }
+                    resume_unwind(panic)
+                }
+            }
+        });
+        let mut incoming = player.get_player_event_channel();
+        let seen = Arc::clone(&tracker);
+        runtime.spawn(async move {
+            while let Some(event) = incoming.recv().await {
+                let message = lock(&seen).event(&event);
+                if let Some(message) = message {
+                    events(message);
+                }
+            }
+        });
+        Ok(Self {
+            session_id,
+            player,
+            mixer,
+            tracker,
+        })
+    }
+}
+
+/// A play Banana asked for that waits for the session: connecting can take a while, and Banana's controls for the
+/// play must not wait with it.
+struct Wanted {
+    id: u32,
+    uri: SpotifyUri,
+    position_ms: u32,
+    /// Paused (or still to be paused) before the track started.
+    paused: bool,
+}
+
+/// The add-on's one player. It is made at the first play and made again when the session changes.
+///
+/// Shared between the thread that reads Banana's messages, which only changes what is playing, and the thread that
+/// does the slow work. Every method here is quick.
+pub struct Playback {
+    events: Events,
+    percent: u8,
+    output: Option<Output>,
+    wanted: Option<Wanted>,
+}
+
+impl Playback {
+    pub fn new(events: Events) -> Self {
+        Self {
+            events,
+            percent: 100,
+            output: None,
+            wanted: None,
+        }
     }
 
-    pub fn play(&self, track_id_or_uri: &str, position_ms: u32) -> Result<(), ErrorCode> {
-        let id = parse_track_id(track_id_or_uri).ok_or(ErrorCode::Unsupported)?;
-        let uri = SpotifyUri::from_uri(&format!("spotify:track:{id}"))
+    /// Notes that Banana asked for `track_id_or_uri` as play `id`, and silences the play before it. The track starts
+    /// with [`Playback::start`] once a session is ready.
+    pub fn want(
+        &mut self,
+        id: u32,
+        track_id_or_uri: &str,
+        position_ms: u32,
+    ) -> Result<(), ErrorCode> {
+        let track = parse_track_id(track_id_or_uri).ok_or(ErrorCode::Unsupported)?;
+        let uri = SpotifyUri::from_uri(&format!("spotify:track:{track}"))
             .map_err(|_| ErrorCode::Unsupported)?;
-        self.player.load(uri, true, position_ms);
+        self.silence();
+        self.wanted = Some(Wanted {
+            id,
+            uri,
+            position_ms,
+            paused: false,
+        });
         Ok(())
     }
 
-    pub fn pause(&self) {
-        self.player.pause();
+    /// Whether Banana still wants play `id` started: it has not stopped or replaced it since.
+    pub fn is_wanted(&self, id: u32) -> bool {
+        self.wanted.as_ref().is_some_and(|wanted| wanted.id == id)
     }
 
-    pub fn resume(&self) {
-        self.player.play();
+    /// Gives up on play `id` because no session came. True when Banana still wants it, so that it gets an error.
+    pub fn give_up(&mut self, id: u32) -> bool {
+        self.wanted.take_if(|wanted| wanted.id == id).is_some()
     }
 
-    pub fn stop(&self) {
-        self.player.stop();
+    /// Loads and starts the play `id` that [`Playback::want`] noted, unless Banana has stopped or replaced it since.
+    pub fn start(&mut self, session: Session, runtime: &Handle, id: u32) -> Result<(), ErrorCode> {
+        let Some(wanted) = self.wanted.take_if(|wanted| wanted.id == id) else {
+            return Ok(());
+        };
+        if self.output.as_ref().is_none_or(|output| {
+            output.session_id != session.session_id()
+                || output.player.is_invalid()
+                || lock(&output.tracker).is_broken()
+        }) {
+            self.stop_all();
+            self.output = Some(Output::new(session, runtime, Arc::clone(&self.events))?);
+        }
+        let output = self.output.as_ref().ok_or(ErrorCode::Failed)?;
+        output.mixer.set_volume(volume_percent_to_u16(self.percent));
+        // Noted before the load so that the number the player announces for it finds this id.
+        let broken = {
+            let mut tracker = lock(&output.tracker);
+            tracker.loaded(id);
+            tracker.is_broken()
+        };
+        if broken {
+            // The player's thread ended before this play was noted, so nothing else will answer for it.
+            return Err(ErrorCode::Failed);
+        }
+        output
+            .player
+            .load(wanted.uri, !wanted.paused, wanted.position_ms);
+        Ok(())
     }
 
-    pub fn seek(&self, position_ms: u32) {
-        self.player.seek(position_ms);
+    /// The play that waits for its session, when `id` is that play.
+    fn waiting(&mut self, id: u32) -> Option<&mut Wanted> {
+        self.wanted.as_mut().filter(|wanted| wanted.id == id)
     }
 
-    pub fn set_volume(&self, percent: u8) {
-        self.mixer.set_volume(volume_percent_to_u16(percent));
+    /// The player, when `id` is the play it has.
+    fn current(&self, id: u32) -> Option<&Output> {
+        self.output
+            .as_ref()
+            .filter(|output| lock(&output.tracker).current() == Some(id))
     }
 
-    pub fn events(&self) -> PlayerEventChannel {
-        self.player.get_player_event_channel()
+    pub fn pause(&mut self, id: u32) {
+        if let Some(wanted) = self.waiting(id) {
+            wanted.paused = true;
+        } else if let Some(output) = self.current(id) {
+            output.player.pause();
+        }
+    }
+
+    pub fn resume(&mut self, id: u32) {
+        if let Some(wanted) = self.waiting(id) {
+            wanted.paused = false;
+        } else if let Some(output) = self.current(id) {
+            output.player.play();
+        }
+    }
+
+    pub fn seek(&mut self, id: u32, position_ms: u32) {
+        if let Some(wanted) = self.waiting(id) {
+            wanted.position_ms = position_ms;
+        } else if let Some(output) = self.current(id) {
+            output.player.seek(position_ms);
+        }
+    }
+
+    pub fn stop(&mut self, id: u32) {
+        if self.waiting(id).is_some() {
+            self.wanted = None;
+        } else if let Some(output) = self.current(id) {
+            lock(&output.tracker).stopped();
+            output.player.stop();
+        }
+    }
+
+    /// Stops what plays now, and says nothing more about it.
+    fn silence(&self) {
+        if let Some(output) = &self.output {
+            lock(&output.tracker).stopped();
+            output.player.stop();
+        }
+    }
+
+    pub fn stop_all(&mut self) {
+        self.wanted = None;
+        if let Some(output) = self.output.take() {
+            lock(&output.tracker).stopped();
+            output.player.stop();
+            // Dropping the player waits for its thread, which can take seconds when it is busy. Neither the thread that
+            // reads Banana's messages nor this lock may wait for that. (If no thread can be made, the closure is
+            // dropped on the spot, and the output with it.)
+            let _ = thread::Builder::new()
+                .name("player-drop".into())
+                .spawn(move || drop(output));
+        }
+    }
+
+    /// Kept for the next play too: Banana sends it just before `play`.
+    pub fn set_volume(&mut self, percent: u8) {
+        self.percent = percent.min(100);
+        if let Some(output) = &self.output {
+            output.mixer.set_volume(volume_percent_to_u16(self.percent));
+        }
     }
 }
 
@@ -143,54 +397,164 @@ mod tests {
         assert_eq!(volume_percent_to_u16(200), u16::MAX);
     }
 
+    fn uri() -> SpotifyUri {
+        SpotifyUri::from_uri("spotify:track:4cOdK2wGLETKBW3PvgPWqT").unwrap()
+    }
+
+    fn said(id: u32, state: PlaybackState, position_ms: u32) -> Option<AddonMessage> {
+        Some(AddonMessage::Playback {
+            id,
+            state,
+            position_ms,
+            duration_ms: None,
+        })
+    }
+
+    fn playing(request: u64, position_ms: u32) -> PlayerEvent {
+        PlayerEvent::Playing {
+            play_request_id: request,
+            track_id: uri(),
+            position_ms,
+        }
+    }
+
+    fn numbered(request: u64) -> PlayerEvent {
+        PlayerEvent::PlayRequestIdChanged {
+            play_request_id: request,
+        }
+    }
+
     #[test]
-    fn player_events_map_to_spec_playback_states() {
-        let track_id = SpotifyUri::from_uri("spotify:track:4cOdK2wGLETKBW3PvgPWqT").unwrap();
+    fn events_carry_the_banana_id_of_the_load_they_belong_to() {
+        let mut tracker = PlayTracker::default();
+        tracker.loaded(7);
+        assert_eq!(tracker.event(&numbered(1)), None);
         assert_eq!(
-            map_player_event(&PlayerEvent::Playing {
-                play_request_id: 1,
-                track_id: track_id.clone(),
-                position_ms: 12_345,
-            }),
-            Some(PlaybackEvent {
-                state: PlaybackState::Playing,
-                position_ms: 12_345,
-                duration_ms: None,
-            })
+            tracker.event(&playing(1, 500)),
+            said(7, PlaybackState::Playing, 500)
         );
         assert_eq!(
-            map_player_event(&PlayerEvent::Paused {
+            tracker.event(&PlayerEvent::Seeked {
                 play_request_id: 1,
-                track_id: track_id.clone(),
-                position_ms: 5_000,
+                track_id: uri(),
+                position_ms: 900
             }),
-            Some(PlaybackEvent {
-                state: PlaybackState::Paused,
-                position_ms: 5_000,
-                duration_ms: None,
-            })
+            said(7, PlaybackState::Playing, 900)
+        );
+        // A reload to seek announces the same number and takes no new id.
+        assert_eq!(tracker.event(&numbered(1)), None);
+
+        // The next play is asked for while the first one is still ending: its end says nothing.
+        tracker.loaded(9);
+        let ended = |request| PlayerEvent::EndOfTrack {
+            play_request_id: request,
+            track_id: uri(),
+        };
+        assert_eq!(tracker.event(&ended(1)), None);
+        assert_eq!(tracker.event(&numbered(2)), None);
+        assert_eq!(tracker.event(&ended(1)), None);
+        assert_eq!(tracker.event(&ended(2)), said(9, PlaybackState::Ended, 0));
+
+        tracker.stopped();
+        assert_eq!(tracker.event(&playing(2, 0)), None);
+    }
+
+    const TRACK: &str = "spotify:track:4cOdK2wGLETKBW3PvgPWqT";
+
+    fn playback() -> Playback {
+        Playback::new(Arc::new(|_| {}))
+    }
+
+    #[test]
+    fn controls_for_a_play_that_waits_for_its_session_are_kept_for_its_start() {
+        let mut playback = playback();
+        assert_eq!(playback.want(1, TRACK, 4_000), Ok(()));
+        playback.pause(1);
+        playback.seek(1, 9_000);
+        let wanted = playback.wanted.as_ref().unwrap();
+        assert!(wanted.paused);
+        assert_eq!(wanted.position_ms, 9_000);
+        // Controls for any other play change nothing.
+        playback.resume(2);
+        assert!(playback.wanted.as_ref().unwrap().paused);
+        playback.resume(1);
+        assert!(!playback.wanted.as_ref().unwrap().paused);
+        assert!(playback.is_wanted(1));
+        assert!(!playback.is_wanted(2));
+        assert!(playback.give_up(1));
+        assert!(!playback.give_up(1));
+        assert!(!playback.is_wanted(1));
+    }
+
+    #[test]
+    fn a_stopped_or_replaced_play_that_waits_is_not_started_or_answered() {
+        let mut playback = playback();
+        assert_eq!(playback.want(1, TRACK, 0), Ok(()));
+        playback.stop(1);
+        assert!(!playback.give_up(1));
+
+        assert_eq!(playback.want(2, TRACK, 0), Ok(()));
+        assert_eq!(playback.want(3, TRACK, 0), Ok(()));
+        assert!(!playback.give_up(2));
+        playback.stop_all();
+        assert!(!playback.give_up(3));
+
+        assert_eq!(
+            playback.want(4, "spotify:album:4cOdK2wGLETKBW3PvgPWqT", 0),
+            Err(ErrorCode::Unsupported)
+        );
+        assert!(!playback.give_up(4));
+    }
+
+    #[test]
+    fn a_player_without_an_output_device_fails_the_play_that_waits_for_it() {
+        let mut tracker = PlayTracker::default();
+        tracker.loaded(3);
+        assert!(!tracker.is_broken());
+        assert_eq!(tracker.sink_failed(), said(3, PlaybackState::Failed, 0));
+        assert!(tracker.is_broken());
+        // It is said once: the play is over, and later events say nothing.
+        assert_eq!(tracker.current(), None);
+        assert_eq!(tracker.sink_failed(), None);
+        tracker.event(&numbered(1));
+        assert_eq!(tracker.event(&playing(1, 0)), None);
+    }
+
+    #[test]
+    fn a_player_that_broke_before_the_play_was_noted_leaves_the_answer_to_the_caller() {
+        let mut tracker = PlayTracker::default();
+        assert_eq!(tracker.sink_failed(), None);
+        tracker.loaded(5);
+        assert!(tracker.is_broken());
+    }
+
+    #[test]
+    fn pause_and_failure_map_to_their_states() {
+        let mut tracker = PlayTracker::default();
+        tracker.loaded(1);
+        tracker.event(&numbered(4));
+        assert_eq!(
+            tracker.event(&PlayerEvent::Paused {
+                play_request_id: 4,
+                track_id: uri(),
+                position_ms: 5_000
+            }),
+            said(1, PlaybackState::Paused, 5_000)
         );
         assert_eq!(
-            map_player_event(&PlayerEvent::EndOfTrack {
-                play_request_id: 1,
-                track_id: track_id.clone(),
+            tracker.event(&PlayerEvent::Seeked {
+                play_request_id: 4,
+                track_id: uri(),
+                position_ms: 100
             }),
-            Some(PlaybackEvent {
-                state: PlaybackState::Ended,
-                position_ms: 0,
-                duration_ms: None,
-            })
+            said(1, PlaybackState::Paused, 100)
         );
         assert_eq!(
-            map_player_event(&PlayerEvent::Unavailable {
-                play_request_id: 1,
-                track_id,
+            tracker.event(&PlayerEvent::Unavailable {
+                play_request_id: 4,
+                track_id: uri()
             }),
-            Some(PlaybackEvent {
-                state: PlaybackState::Failed,
-                position_ms: 0,
-                duration_ms: None,
-            })
+            said(1, PlaybackState::Failed, 0)
         );
     }
 }

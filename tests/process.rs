@@ -6,7 +6,7 @@ use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
-const HELLO_REPLY: &str = r#"{"type":"hello","protocol":1,"capabilities":["search","resolve","account"],"name":"Spotify (unofficial)"}"#;
+const HELLO_REPLY: &str = r#"{"type":"hello","protocol":1,"capabilities":["search","resolve","account","play"],"name":"Spotify (unofficial)"}"#;
 
 fn start(data_dir: &Path) -> Child {
     Command::new(env!("CARGO_BIN_EXE_banana-spotify"))
@@ -63,11 +63,19 @@ fn hello_account_search_resolve_and_shutdown_round_trip_cleanly() {
         r#"{"type":"account","id":1,"signedIn":false,"needs":"premium"}"#
     );
 
-    send(&mut stdin, r#"{"type":"account","id":2,"action":"signIn"}"#);
+    // Signing in asks Spotify for a code, so it is not exercised offline. Playing without an account fails at once.
+    send(&mut stdin, r#"{"type":"volume","id":2,"percent":50}"#);
+    send(
+        &mut stdin,
+        r#"{"type":"play","id":2,"track":"spotify:track:4cOdK2wGLETKBW3PvgPWqT","positionMs":0}"#,
+    );
     assert_eq!(
         recv(&mut stdout),
-        r#"{"type":"error","id":2,"code":"unsupported"}"#
+        r#"{"type":"error","id":2,"code":"failed"}"#
     );
+    // Controls for a play that never started say nothing.
+    send(&mut stdin, r#"{"type":"pause","id":2}"#);
+    send(&mut stdin, r#"{"type":"stop","id":2}"#);
 
     send(
         &mut stdin,
@@ -116,6 +124,49 @@ fn hello_account_search_resolve_and_shutdown_round_trip_cleanly() {
     assert!(rest(&mut stdout).is_empty());
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A sign-out that Banana sent just before it quit must still remove the stored credentials.
+#[test]
+fn a_sign_out_queued_behind_other_requests_finishes_before_the_add_on_ends() {
+    for ending in ["shutdown", "eof"] {
+        let dir = std::env::temp_dir().join(format!(
+            "banana-spotify-signout-{ending}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let credentials = dir.join("credentials");
+        std::fs::create_dir_all(&credentials).unwrap();
+        let file = credentials.join("credentials.json");
+        std::fs::write(&file, "{}").unwrap();
+
+        let mut child = start(&dir);
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        send(
+            &mut stdin,
+            r#"{"type":"hello","protocol":1,"banana":"0.1.0"}"#,
+        );
+        assert_eq!(recv(&mut stdout), HELLO_REPLY);
+        for id in 1..=20 {
+            send(
+                &mut stdin,
+                &format!(r#"{{"type":"account","id":{id},"action":"status"}}"#),
+            );
+        }
+        send(
+            &mut stdin,
+            r#"{"type":"account","id":21,"action":"signOut"}"#,
+        );
+        if ending == "shutdown" {
+            send(&mut stdin, r#"{"type":"shutdown"}"#);
+        }
+        drop(stdin);
+        assert!(child.wait().unwrap().success(), "{ending}");
+        assert!(!file.exists(), "credentials left behind after {ending}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[test]
