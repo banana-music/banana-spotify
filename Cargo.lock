@@ -107,6 +107,8 @@ dependencies = [
  "librespot-core",
  "librespot-oauth",
  "librespot-playback",
+ "librespot-protocol",
+ "protobuf",
  "reqwest",
  "serde",
  "serde_json",

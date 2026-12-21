@@ -12,11 +12,36 @@ pub const PROTOCOL: u32 = 1;
 pub const MAX_TO_ADDON: usize = 64 * 1024;
 pub const MAX_FROM_ADDON: usize = 1024 * 1024;
 pub const MAX_TRACKS: usize = 50;
+pub const MAX_COLLECTIONS: usize = 50;
+/// The most credited artists on one track or release.
+pub const MAX_CREDITS: usize = 20;
 pub const MAX_QUERY_BYTES: usize = 120;
 pub const MAX_URL_BYTES: usize = 500;
 pub const MAX_USER_CODE_CHARS: usize = 32;
 pub const MAX_DURATION_MS: u32 = 24 * 60 * 60 * 1000;
-pub const CAPABILITIES: [&str; 4] = ["search", "resolve", "account", "play"];
+pub const CAPABILITIES: [&str; 5] = ["search", "resolve", "browse", "account", "play"];
+
+/// The optional fields the Banana that started this add-on reads. Banana names them in `BANANA_ADDON_FEATURES`, one word
+/// each. A Banana that does not know a field refuses the whole message, so it only goes out when its word is there.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Features {
+    pub artists: bool,
+    pub release_date: bool,
+}
+
+impl Features {
+    pub fn from_env() -> Self {
+        Self::parse(&std::env::var("BANANA_ADDON_FEATURES").unwrap_or_default())
+    }
+
+    pub fn parse(words: &str) -> Self {
+        let has = |word| words.split_ascii_whitespace().any(|one| one == word);
+        Self {
+            artists: has("artists"),
+            release_date: has("releaseDate"),
+        }
+    }
+}
 
 /// Whether `url` is a sign-in address Banana accepts: HTTPS, a plain host name and URL characters only.
 pub fn is_sign_in_url(url: &str) -> bool {
@@ -62,6 +87,18 @@ pub enum HostMessage {
     Resolve {
         id: u32,
         url: String,
+    },
+    /// An artist's page. The reference is `spotify:artist:<id>`.
+    Artist {
+        id: u32,
+        #[serde(rename = "ref")]
+        target: String,
+    },
+    /// An album's page. The reference is `spotify:album:<id>`.
+    Collection {
+        id: u32,
+        #[serde(rename = "ref")]
+        target: String,
     },
     Account {
         id: u32,
@@ -110,7 +147,60 @@ pub enum AccountAction {
     SignOut,
 }
 
-/// One track in a `results` answer.
+/// A credited artist: `spotify:artist:<id>`, which opens their page, and the name.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Credit {
+    pub id: String,
+    pub name: String,
+}
+
+/// The artist of an `artist` answer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Artist {
+    pub id: String,
+    pub name: String,
+    pub permalink: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_url: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ReleaseKind {
+    Album,
+    Ep,
+    Single,
+}
+
+/// An album, EP or single: one of an artist's releases, or the subject of a `collection` answer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Release {
+    pub id: String,
+    pub title: String,
+    pub kind: ReleaseKind,
+    pub artist: String,
+    /// Only in a `collection` answer. Banana refuses it in an artist's releases.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artist_permalink: Option<String>,
+    pub permalink: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artwork_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_year: Option<String>,
+    /// Needs `release_date` in [`Features`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track_count: Option<u32>,
+    /// Needs `artists` in [`Features`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artists: Vec<Credit>,
+}
+
+/// One track of an answer.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Track {
@@ -125,6 +215,9 @@ pub struct Track {
     pub permalink: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artwork_url: Option<String>,
+    /// Needs `artists` in [`Features`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artists: Vec<Credit>,
 }
 
 /// The add-on to Banana.
@@ -144,6 +237,17 @@ pub enum AddonMessage {
     },
     Results {
         id: u32,
+        tracks: Vec<Track>,
+    },
+    Artist {
+        id: u32,
+        artist: Artist,
+        tracks: Vec<Track>,
+        collections: Vec<Release>,
+    },
+    Collection {
+        id: u32,
+        collection: Release,
         tracks: Vec<Track>,
     },
     Account {
@@ -192,7 +296,38 @@ pub enum ErrorCode {
     Failed,
 }
 
+fn tracks_fit(tracks: &[Track]) -> bool {
+    tracks.len() <= MAX_TRACKS
+        && tracks
+            .iter()
+            .all(|track| track.artists.len() <= MAX_CREDITS)
+}
+
 impl AddonMessage {
+    /// The same message without the optional fields this Banana does not read.
+    pub fn for_features(mut self, features: Features) -> Self {
+        let (tracks, releases): (&mut [Track], &mut [Release]) = match &mut self {
+            Self::Results { tracks, .. } => (tracks, &mut []),
+            Self::Artist {
+                tracks,
+                collections,
+                ..
+            } => (tracks, collections),
+            Self::Collection {
+                collection, tracks, ..
+            } => (tracks, std::slice::from_mut(collection)),
+            _ => return self,
+        };
+        if !features.artists {
+            tracks.iter_mut().for_each(|track| track.artists.clear());
+            releases.iter_mut().for_each(|one| one.artists.clear());
+        }
+        if !features.release_date {
+            releases.iter_mut().for_each(|one| one.release_date = None);
+        }
+        self
+    }
+
     pub fn is_bounded(&self) -> bool {
         match self {
             Self::Hello {
@@ -204,10 +339,24 @@ impl AddonMessage {
                     && capabilities.len() <= 8
                     && capabilities
                         .iter()
-                        .all(|c| matches!(c.as_str(), "search" | "resolve" | "account" | "play"))
+                        .all(|c| CAPABILITIES.contains(&c.as_str()))
                     && name.as_ref().is_none_or(|n| n.chars().count() <= 60)
             }
-            Self::Results { tracks, .. } => tracks.len() <= MAX_TRACKS,
+            Self::Results { tracks, .. } => tracks_fit(tracks),
+            Self::Artist {
+                tracks,
+                collections,
+                ..
+            } => {
+                tracks_fit(tracks)
+                    && collections.len() <= MAX_COLLECTIONS
+                    && collections
+                        .iter()
+                        .all(|one| one.artists.len() <= MAX_CREDITS)
+            }
+            Self::Collection {
+                collection, tracks, ..
+            } => tracks_fit(tracks) && collection.artists.len() <= MAX_CREDITS,
             Self::Account {
                 signed_in,
                 display,
@@ -252,6 +401,7 @@ pub fn decode_host(body: &[u8]) -> Result<HostMessage, FrameError> {
         Some("hello") => &["type", "protocol", "banana"],
         Some("search") => &["type", "id", "query"],
         Some("resolve") => &["type", "id", "url"],
+        Some("artist" | "collection") => &["type", "id", "ref"],
         Some("account") => &["type", "id", "action"],
         Some("play") => &["type", "id", "track", "positionMs"],
         Some("pause" | "resume" | "stop") => &["type", "id"],
@@ -454,6 +604,77 @@ mod tests {
         );
         assert!(!is_sign_in_url("http://spotify.com/pair"));
         assert!(!is_sign_in_url("https://spotify.com@evil.test/"));
+    }
+
+    #[test]
+    fn page_frames_match_host_contract() {
+        let id = "0OdUWJ0sBjDrqHygGUXeCF";
+        assert_eq!(
+            decode_host(
+                br#"{"type":"artist","id":5,"ref":"spotify:artist:0OdUWJ0sBjDrqHygGUXeCF"}"#
+            )
+            .unwrap(),
+            HostMessage::Artist {
+                id: 5,
+                target: format!("spotify:artist:{id}")
+            }
+        );
+        assert_eq!(
+            decode_host(br#"{"type":"collection","id":6,"ref":"x"}"#).unwrap(),
+            HostMessage::Collection {
+                id: 6,
+                target: "x".into()
+            }
+        );
+        assert!(decode_host(br#"{"type":"artist","id":5,"ref":"x","more":1}"#).is_err());
+
+        let band = Credit {
+            id: format!("spotify:artist:{id}"),
+            name: "Band".into(),
+        };
+        let release = Release {
+            id: "spotify:album:4aawyAB9vmqN3uQ7FjRGTy".into(),
+            title: "First".into(),
+            kind: ReleaseKind::Ep,
+            artist: "Band".into(),
+            artist_permalink: None,
+            permalink: "https://open.spotify.com/album/4aawyAB9vmqN3uQ7FjRGTy".into(),
+            artwork_url: None,
+            release_year: Some("2024".into()),
+            release_date: Some("2024-05-17".into()),
+            track_count: Some(4),
+            artists: vec![band.clone()],
+        };
+        let page = AddonMessage::Artist {
+            id: 5,
+            artist: Artist {
+                id: band.id.clone(),
+                name: "Band".into(),
+                permalink: format!("https://open.spotify.com/artist/{id}"),
+                avatar_url: None,
+            },
+            tracks: Vec::new(),
+            collections: vec![release],
+        };
+        let all = Features::parse("artists other releaseDate");
+        assert_eq!(page.clone().for_features(all), page);
+        let sent = |features| {
+            let frame = encode_frame(&page.clone().for_features(features)).unwrap();
+            String::from_utf8(frame[4..].to_vec()).unwrap()
+        };
+        let head = r#"{"type":"artist","id":5,"artist":{"id":"spotify:artist:0OdUWJ0sBjDrqHygGUXeCF","name":"Band","permalink":"https://open.spotify.com/artist/0OdUWJ0sBjDrqHygGUXeCF"},"tracks":[],"collections":[{"id":"spotify:album:4aawyAB9vmqN3uQ7FjRGTy","title":"First","kind":"ep","artist":"Band","permalink":"https://open.spotify.com/album/4aawyAB9vmqN3uQ7FjRGTy","releaseYear":"2024","#;
+        assert_eq!(
+            sent(all),
+            format!(
+                r#"{head}"releaseDate":"2024-05-17","trackCount":4,"artists":[{{"id":"spotify:artist:{id}","name":"Band"}}]}}]}}"#
+            )
+        );
+        // A Banana that names no feature gets only what it has always read.
+        assert_eq!(
+            sent(Features::parse("")),
+            format!(r#"{head}"trackCount":4}}]}}"#)
+        );
+        assert_eq!(Features::parse("artistsreleaseDate"), Features::default());
     }
 
     #[test]

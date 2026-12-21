@@ -11,11 +11,12 @@ An optional add-on for [Banana](https://github.com/banana-music/banana) that con
 > Use at your own risk. Unofficial and not endorsed by Spotify. Needs Spotify Premium. Your account could be limited or banned.
 
 > [!NOTE]
-> Early work. Search, track lookup, sign-in and playback are built and tested offline, not yet with a real Premium account. It needs a Banana build with add-on sign-in and playback. No release has been published yet.
+> Early work. Search, artist and album pages, track lookup, sign-in and playback are built and tested offline, not yet with a real Premium account. It needs a Banana build with add-on sign-in and playback. No release has been published yet.
 
 ## What it does
 
 - Search Spotify from Banana's search bar and open Spotify tracks.
+- Open Spotify artist and album pages in Banana, with top songs, albums, singles and EPs.
 - Sign in from Banana's Settings: it shows a Spotify address and code, and your browser opens only when you press Open link.
 - Play music with your Premium account inside Banana, with play, pause, resume, stop, seek, and volume controls.
 - Keep your sign-in inside the add-on's own sandboxed data folder (`BANANA_ADDON_DATA`). Signing out deletes the stored credentials and cached audio files.
@@ -32,13 +33,27 @@ Before a release is published, the card shows Not installed with Install, and "N
 
 ## For developers
 
-`addon.json` declares `["search", "resolve", "account", "play"]`. The wire messages are described in Banana's `docs/addons.md`.
+`addon.json` declares `["search", "resolve", "browse", "account", "play"]`. The wire messages are described in Banana's `docs/addons.md`.
 
 ## Current status
 
 The `account` handler (`status`, `signIn`, `signOut`) keeps reusable `librespot` credentials strictly inside `BANANA_ADDON_DATA` (`credentials/credentials.json` and `audio/`). `signIn` reconnects stored credentials when present. Otherwise it asks Spotify for a device code with `librespot-oauth`, answers at once with `authUrl` and `userCode`, and waits for your approval in the background. `signOut` cancels a waiting sign-in, shuts down any session and deletes stored credentials and cached audio files.
 
-Search and resolve use the signed-in `librespot` session's `login5` bearer token (`Session::login5().auth_token()`) to query `api.spotify.com/v1/search?type=track` and `api.spotify.com/v1/tracks/{id}` without Spotify developer app keys from Banana. Results map to Banana's `Track` contract: tracks without a valid 22-character base62 id, title, or artist are dropped, control characters are stripped, artwork is restricted to `https://i.scdn.co` or `https://mosaic.scdn.co`, duplicates are removed by id, and answers are capped at 50 tracks.
+Every request uses the signed-in `librespot` session's `login5` bearer token (`Session::login5().auth_token()`), so Banana needs no Spotify developer app keys.
+
+| Needed | Where it comes from |
+|---|---|
+| Search | The `searchTracks` query on `api-partner.spotify.com/pathfinder`, as in Spotify's own apps. If Spotify refuses that query, `api.spotify.com/v1/search`, which gives at most 10 songs. |
+| Artist and album pages | Spotify's metadata service (`extended-metadata` on the session's access point), in two requests: one for the page and one for all its songs and releases. |
+| Links | `api.spotify.com/v1/tracks/{id}` |
+
+The first two are undocumented and can change without notice. `src/search.rs` holds the hash that names the search query. When Spotify drops that query, the hash needs an update.
+
+After a 429 the add-on sends nothing more to that service until the time Spotify named, or for 30 seconds. It keeps the last 32 pages in memory for 10 minutes and writes none of them to disk. Signing out empties them.
+
+`BANANA_ADDON_FEATURES` tells the add-on which optional fields this Banana reads. Without it, credited artists and release dates are left out.
+
+Results map to Banana's `Track` contract: tracks without a valid 22-character base62 id, title, or artist are dropped, control characters are stripped, artwork is restricted to `https://i.scdn.co` or `https://mosaic.scdn.co`, duplicates are removed by id, and answers are capped at 50 tracks.
 
 `src/playback.rs` drives a `librespot` player with the `rodio` sink and `SoftMixer`. `playback` messages report `playing`, `paused`, `ended` or `failed` with `positionMs` once a second, and carry the id of the play they belong to.
 
@@ -51,7 +66,9 @@ Search and resolve use the signed-in `librespot` session's `login5` bearer token
 ## What is untested
 
 - Live Spotify Premium sign-in, including whether Spotify accepts device codes for `librespot`'s default client id. If it does not, sign-in needs a different flow.
-- Live `login5` token exchange against `api.spotify.com/v1/search` and `v1/tracks/{id}`.
+- Live `login5` token exchange, and whether each service in the table above answers this add-on.
+- Artist and album pages with real data. The tests use answers made by hand from librespot's message definitions.
+- What happens with a Free account: librespot ends the process, so Banana says the add-on stopped.
 - Live track decryption and audio streaming with a real Spotify Premium account.
 - Audio output from inside a Windows AppContainer (`Banana.Addon.spotify-librespot` with only `internetClient`).
 

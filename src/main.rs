@@ -3,12 +3,16 @@
 //! Speaks the length-prefixed JSON protocol from `docs/addons.md` on stdin and stdout.
 //! Only protocol frames go to stdout; diagnostic lines go to stderr, which the host discards.
 
+use banana_spotify::memory::Page;
 use banana_spotify::playback::{Events, Playback};
 use banana_spotify::protocol::{
-    AccountAction, AccountNeed, AddonMessage, CAPABILITIES, ErrorCode, FrameError, FrameReader,
-    HostMessage, MAX_TO_ADDON, PROTOCOL, decode_host, encode_frame, write_frame,
+    AccountAction, AccountNeed, AddonMessage, CAPABILITIES, ErrorCode, Features, FrameError,
+    FrameReader, HostMessage, MAX_TO_ADDON, PROTOCOL, decode_host, encode_frame, write_frame,
 };
-use banana_spotify::spotify::{AccountView, SpotifyFailure, SpotifyRuntime};
+use banana_spotify::spotify::{
+    AccountView, Lookups, SpotifyFailure, SpotifyRuntime, is_page_uri, parse_track_id,
+    validate_query,
+};
 use std::collections::VecDeque;
 use std::io::{self, BufReader};
 use std::process::ExitCode;
@@ -60,7 +64,8 @@ fn run() -> Result<(), String> {
     let playback = Arc::new(Mutex::new(Playback::new(events)));
 
     // Two threads share the work. This one reads Banana's messages and does only quick things with them, so a pause,
-    // a stop or a seek never waits. The slow work (a search, a lookup, connecting to Spotify) goes to the other one.
+    // a stop or a seek never waits. Connecting to Spotify goes to the other one, which then gives each search and each
+    // page a thread of its own.
     let (jobs, incoming) = mpsc::channel();
     let helper = Arc::clone(&playback);
     let worker = thread::Builder::new()
@@ -111,6 +116,15 @@ fn serve(
             }
             HostMessage::Search { id, query } => hand_over(Work::Search { id, query })?,
             HostMessage::Resolve { id, url } => hand_over(Work::Resolve { id, url })?,
+            HostMessage::Artist { id, target } if is_page_uri(&target, "artist") => {
+                hand_over(Work::Page { id, uri: target })?;
+            }
+            HostMessage::Collection { id, target } if is_page_uri(&target, "album") => {
+                hand_over(Work::Page { id, uri: target })?;
+            }
+            HostMessage::Artist { id, .. } | HostMessage::Collection { id, .. } => {
+                send(&error_reply(id, SpotifyFailure::unsupported()))?;
+            }
             HostMessage::Play {
                 id,
                 track,
@@ -145,14 +159,19 @@ enum Work {
         id: u32,
         url: String,
     },
+    /// An artist or album page.
+    Page {
+        id: u32,
+        uri: String,
+    },
     /// A play that [`Playback::want`] has noted, waiting for the session.
     Play {
         id: u32,
     },
 }
 
-/// The work thread: answers the requests in the order they came, except that a play goes ahead of searches that still
-/// wait, because a play has to start within Banana's answer limit. When the reading thread has ended, it answers only
+/// The work thread: takes the requests in the order they came, except that a play goes ahead of searches and pages that
+/// still wait, because a play has to start within Banana's answer limit. When the reading thread has ended, it answers only
 /// what must still happen: a sign-out.
 fn work(
     mut runtime: SpotifyRuntime,
@@ -187,14 +206,28 @@ fn work(
         };
         let answer = match next {
             Work::Account { id, action } => Some(handle_account(&mut runtime, id, action)),
-            Work::Search { id, query } => Some(match runtime.search(&query) {
-                Ok(tracks) => AddonMessage::Results { id, tracks },
-                Err(failure) => error_reply(id, failure),
-            }),
-            Work::Resolve { id, url } => Some(match runtime.resolve(&url) {
-                Ok(tracks) => AddonMessage::Results { id, tracks },
-                Err(failure) => error_reply(id, failure),
-            }),
+            Work::Search { id, query } => {
+                let ready = validate_query(&query).and_then(|_| runtime.lookups());
+                aside(id, ready, move |lookups| {
+                    let tracks = lookups.search(&query)?;
+                    Ok(AddonMessage::Results { id, tracks })
+                })
+            }
+            Work::Resolve { id, url } => {
+                let ready = parse_track_id(&url)
+                    .ok_or_else(SpotifyFailure::unsupported)
+                    .and_then(|_| runtime.lookups());
+                aside(id, ready, move |lookups| {
+                    let tracks = lookups.resolve(&url)?;
+                    Ok(AddonMessage::Results { id, tracks })
+                })
+            }
+            Work::Page { id, uri } => match runtime.kept_page(&uri) {
+                Some(page) => Some(page_reply(id, page)),
+                None => aside(id, runtime.lookups(), move |lookups| {
+                    Ok(page_reply(id, lookups.page(&uri)?))
+                }),
+            },
             // A play that Banana has stopped or replaced since it was asked for is not worth a connection.
             Work::Play { id } if !shared(playback).is_wanted(id) => None,
             Work::Play { id } => match runtime.connected_session() {
@@ -218,6 +251,48 @@ fn work(
     }
 }
 
+/// Answers request `id` from a thread of its own, or gives back the answer when that cannot start. Banana never has more
+/// than a few requests out, so neither are there more threads.
+fn aside(
+    id: u32,
+    ready: Result<Lookups, SpotifyFailure>,
+    ask: impl FnOnce(&Lookups) -> Result<AddonMessage, SpotifyFailure> + Send + 'static,
+) -> Option<AddonMessage> {
+    let lookups = match ready {
+        Ok(lookups) => lookups,
+        Err(failure) => return Some(error_reply(id, failure)),
+    };
+    thread::Builder::new()
+        .name("lookup".into())
+        .spawn(move || {
+            let answer = ask(&lookups).unwrap_or_else(|failure| error_reply(id, failure));
+            // A write that fails means Banana is gone, and the end of the input ends the add-on.
+            let _ = send(&answer);
+        })
+        .err()
+        .map(|_| error_reply(id, SpotifyFailure::failed()))
+}
+
+fn page_reply(id: u32, page: Page) -> AddonMessage {
+    match page {
+        Page::Artist {
+            artist,
+            tracks,
+            releases,
+        } => AddonMessage::Artist {
+            id,
+            artist,
+            tracks,
+            collections: releases,
+        },
+        Page::Album { album, tracks } => AddonMessage::Collection {
+            id,
+            collection: album,
+            tracks,
+        },
+    }
+}
+
 /// Banana has gone: a sign-out is the one request that still matters, because it removes the stored credentials.
 fn keep_only_sign_outs(queue: &mut VecDeque<Work>) {
     queue.retain(|job| {
@@ -233,10 +308,13 @@ fn keep_only_sign_outs(queue: &mut VecDeque<Work>) {
 
 /// The index of the request to answer next.
 fn next_index(queue: &VecDeque<Work>) -> usize {
-    let first_that_is_not_a_search = queue
-        .iter()
-        .position(|job| !matches!(job, Work::Search { .. } | Work::Resolve { .. }));
-    match first_that_is_not_a_search {
+    let first_that_is_not_a_lookup = queue.iter().position(|job| {
+        !matches!(
+            job,
+            Work::Search { .. } | Work::Resolve { .. } | Work::Page { .. }
+        )
+    });
+    match first_that_is_not_a_lookup {
         Some(index) if matches!(queue[index], Work::Play { .. }) => index,
         _ => 0,
     }
@@ -298,9 +376,11 @@ fn read_error(error: FrameError) -> String {
     format!("input frame: {error}")
 }
 
-/// Writes one frame. The lock on standard output keeps frames from the two threads apart.
+/// Writes one frame, without the fields this Banana does not read. The lock on standard output keeps frames from different
+/// threads apart.
 fn send(message: &AddonMessage) -> Result<(), String> {
-    let frame = encode_frame(message).map_err(|error| format!("encode frame: {error}"))?;
+    let message = message.clone().for_features(Features::from_env());
+    let frame = encode_frame(&message).map_err(|error| format!("encode frame: {error}"))?;
     write_frame(&mut io::stdout().lock(), &frame).map_err(|error| format!("write frame: {error}"))
 }
 
@@ -320,13 +400,18 @@ mod tests {
             Work::Account { id, .. }
             | Work::Search { id, .. }
             | Work::Resolve { id, .. }
+            | Work::Page { id, .. }
             | Work::Play { id } => *id,
         }
     }
 
     #[test]
     fn a_play_goes_ahead_of_searches_that_wait() {
-        let queue = VecDeque::from([search(1), search(2), Work::Play { id: 3 }, search(4)]);
+        let page = Work::Page {
+            id: 2,
+            uri: "spotify:artist:0OdUWJ0sBjDrqHygGUXeCF".into(),
+        };
+        let queue = VecDeque::from([search(1), page, Work::Play { id: 3 }, search(4)]);
         assert_eq!(id_of(&queue[next_index(&queue)]), 3);
     }
 
