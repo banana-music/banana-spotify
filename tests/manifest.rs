@@ -7,7 +7,8 @@ use std::path::Path;
 const MANIFEST: &str = include_str!("../addon.json");
 const README: &str = include_str!("../README.md");
 const CARGO: &str = include_str!("../Cargo.toml");
-const DISCLAIMER: &str = "Unofficial. Needs Spotify Premium. Your account could be limited or banned.";
+const DISCLAIMER: &str =
+    "Unofficial. Needs Spotify Premium. Your account could be limited or banned.";
 
 fn keys_of(value: &Value) -> BTreeSet<&str> {
     value
