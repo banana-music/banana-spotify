@@ -68,6 +68,30 @@ fn manifest_matches_host_rules_and_honest_phase2_capabilities() {
     assert!(CARGO.contains("name = \"banana-spotify\""));
 }
 
+fn assert_all_uses_pinned_to_sha(workflow: &str, name: &str) {
+    let mut found = 0;
+    for line in workflow.lines() {
+        let trimmed = line.trim();
+        let rest = trimmed
+            .strip_prefix("- uses:")
+            .or_else(|| trimmed.strip_prefix("uses:"));
+        let Some(rest) = rest else { continue };
+        let target = rest.split('#').next().unwrap_or("").trim();
+        let Some((_, sha)) = target.rsplit_once('@') else {
+            panic!("{name}: uses line missing @<40-hex-sha>: {target}");
+        };
+        assert!(
+            sha.len() == 40
+                && sha
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "{name}: action ref is not a 40-char lowercase hex SHA: {target}"
+        );
+        found += 1;
+    }
+    assert!(found > 0, "{name}: expected at least one uses: line");
+}
+
 #[test]
 fn readme_leads_with_disclaimer_and_contains_no_dashes_or_connect_crates() {
     assert_eq!(README.lines().next().unwrap_or(""), DISCLAIMER);
@@ -75,16 +99,26 @@ fn readme_leads_with_disclaimer_and_contains_no_dashes_or_connect_crates() {
     assert!(!CARGO.contains("librespot-connect"));
     assert!(!CARGO.contains("librespot-discovery"));
     let ci = include_str!("../.github/workflows/ci.yml");
-    for needle in ["cargo fmt", "cargo clippy", "cargo test", "windows-latest"] {
+    let release = include_str!("../.github/workflows/release.yml");
+    assert_all_uses_pinned_to_sha(ci, "ci.yml");
+    assert_all_uses_pinned_to_sha(release, "release.yml");
+    for needle in [
+        "cargo fmt",
+        "cargo clippy",
+        "cargo test",
+        "node --test tools/release-tools.test.mjs",
+        "windows-latest",
+        "persist-credentials: false",
+    ] {
         assert!(ci.contains(needle), "CI runs {needle}");
     }
-    let release = include_str!("../.github/workflows/release.yml");
     for needle in [
         "v*",
         "windows-latest",
         "cargo test --locked",
         "cargo build --release --locked",
         "environment: release-sign",
+        "persist-credentials: false",
         "banana-spotify.exe",
         "addon.json",
         "banana-addon.json",
@@ -100,15 +134,12 @@ fn readme_leads_with_disclaimer_and_contains_no_dashes_or_connect_crates() {
             "release workflow includes {needle}"
         );
     }
-    assert!(
-        !release.contains("@v4") && !release.contains("@stable"),
-        "release workflow pins every action to a commit SHA"
-    );
     for file in [
         "rust-toolchain.toml",
         "scripts/make-release.ps1",
         "tools/make-index.mjs",
         "tools/sign-index.mjs",
+        "tools/release-tools.test.mjs",
     ] {
         assert!(Path::new(file).is_file(), "release helper exists: {file}");
     }
