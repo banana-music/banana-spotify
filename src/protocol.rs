@@ -13,6 +13,8 @@ pub const MAX_TO_ADDON: usize = 64 * 1024;
 pub const MAX_FROM_ADDON: usize = 1024 * 1024;
 pub const MAX_TRACKS: usize = 50;
 pub const MAX_COLLECTIONS: usize = 50;
+/// The most releases of others an artist's page may hold, beside [`MAX_COLLECTIONS`] of the artist's own.
+pub const MAX_APPEARS_ON: usize = 20;
 /// The most credited artists on one track or release.
 pub const MAX_CREDITS: usize = 20;
 pub const MAX_QUERY_BYTES: usize = 120;
@@ -27,6 +29,7 @@ pub const CAPABILITIES: [&str; 5] = ["search", "resolve", "browse", "account", "
 pub struct Features {
     pub artists: bool,
     pub release_date: bool,
+    pub appears_on: bool,
 }
 
 impl Features {
@@ -39,6 +42,7 @@ impl Features {
         Self {
             artists: has("artists"),
             release_date: has("releaseDate"),
+            appears_on: has("appearsOn"),
         }
     }
 }
@@ -195,6 +199,10 @@ pub struct Release {
     pub release_date: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub track_count: Option<u32>,
+    /// On an artist's page: someone else's release that this artist is on. Needs `appears_on` in [`Features`]; without
+    /// it such a release is left out, because it would pass for the artist's own.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub appears_on: bool,
     /// Needs `artists` in [`Features`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub artists: Vec<Credit>,
@@ -306,6 +314,11 @@ fn tracks_fit(tracks: &[Track]) -> bool {
 impl AddonMessage {
     /// The same message without the optional fields this Banana does not read.
     pub fn for_features(mut self, features: Features) -> Self {
+        if let Self::Artist { collections, .. } = &mut self
+            && !features.appears_on
+        {
+            collections.retain(|one| !one.appears_on);
+        }
         let (tracks, releases): (&mut [Track], &mut [Release]) = match &mut self {
             Self::Results { tracks, .. } => (tracks, &mut []),
             Self::Artist {
@@ -348,8 +361,10 @@ impl AddonMessage {
                 collections,
                 ..
             } => {
+                let guest = collections.iter().filter(|one| one.appears_on).count();
                 tracks_fit(tracks)
-                    && collections.len() <= MAX_COLLECTIONS
+                    && guest <= MAX_APPEARS_ON
+                    && collections.len() - guest <= MAX_COLLECTIONS
                     && collections
                         .iter()
                         .all(|one| one.artists.len() <= MAX_CREDITS)
@@ -643,7 +658,12 @@ mod tests {
             release_year: Some("2024".into()),
             release_date: Some("2024-05-17".into()),
             track_count: Some(4),
+            appears_on: false,
             artists: vec![band.clone()],
+        };
+        let guest = Release {
+            appears_on: true,
+            ..release.clone()
         };
         let page = AddonMessage::Artist {
             id: 5,
@@ -656,7 +676,21 @@ mod tests {
             tracks: Vec::new(),
             collections: vec![release],
         };
+        let mut with_guest = page.clone();
+        if let AddonMessage::Artist { collections, .. } = &mut with_guest {
+            collections.push(guest);
+        }
+        // A Banana that does not know the mark would show the release as the artist's own.
+        let marks = Features::parse("artists releaseDate appearsOn");
+        assert_eq!(with_guest.clone().for_features(marks), with_guest);
+        let frame = encode_frame(&with_guest).unwrap();
+        let body = String::from_utf8(frame[4..].to_vec()).unwrap();
+        assert_eq!(
+            body.matches(r#""trackCount":4,"appearsOn":true,"#).count(),
+            1
+        );
         let all = Features::parse("artists other releaseDate");
+        assert_eq!(with_guest.for_features(all), page);
         assert_eq!(page.clone().for_features(all), page);
         let sent = |features| {
             let frame = encode_frame(&page.clone().for_features(features)).unwrap();

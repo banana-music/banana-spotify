@@ -4,7 +4,9 @@
 //! releases. The second gets all of those at once. The messages are librespot's; what they mean is worked out here.
 
 use crate::memory::Page;
-use crate::protocol::{Artist, MAX_COLLECTIONS, MAX_TRACKS, Release, ReleaseKind, Track};
+use crate::protocol::{
+    Artist, MAX_APPEARS_ON, MAX_COLLECTIONS, MAX_TRACKS, Release, ReleaseKind, Track,
+};
 use crate::spotify::{
     Access, SpotifyFailure, base62_of, clean_text, joined_credits, sanitize_duration,
 };
@@ -23,8 +25,8 @@ const MAX_ENTITIES: usize = 100;
 const MAX_TOP_TRACKS: usize = 10;
 /// Albums come first, then singles and EPs, then compilations, each up to its share and never past the total.
 const MAX_ALBUMS: usize = 45;
-const MAX_WITH_SINGLES: usize = 85;
-const MAX_RELEASES: usize = MAX_ENTITIES - MAX_TOP_TRACKS;
+const MAX_WITH_SINGLES: usize = 65;
+const MAX_RELEASES: usize = MAX_ENTITIES - MAX_TOP_TRACKS - MAX_APPEARS_ON;
 
 const OK: i32 = 200;
 const NOT_FOUND: i32 = 404;
@@ -107,6 +109,8 @@ pub enum Outline {
         artist: Artist,
         tracks: Vec<String>,
         releases: Vec<String>,
+        /// Releases of others that the artist is on.
+        appears_on: Vec<String>,
     },
     Album {
         album: Release,
@@ -119,6 +123,7 @@ pub fn outline(uri: &str, answers: &Answers, access: &Access) -> Result<Outline,
     if let Some(id) = base62_of(uri, "artist") {
         let found: metadata::Artist = answers.get(uri)?;
         let name = clean_text(found.name()).ok_or_else(SpotifyFailure::not_found)?;
+        let releases = releases(&found);
         return Ok(Outline::Artist {
             artist: Artist {
                 id: uri.to_owned(),
@@ -127,7 +132,8 @@ pub fn outline(uri: &str, answers: &Answers, access: &Access) -> Result<Outline,
                 avatar_url: picture(&found.portrait_group.image, &found.portrait, &LARGE_FIRST),
             },
             tracks: top_tracks(&found, &access.country),
-            releases: releases(&found),
+            appears_on: appears_on(&found, &releases),
+            releases,
         });
     }
     base62_of(uri, "album").ok_or_else(SpotifyFailure::unsupported)?;
@@ -150,16 +156,20 @@ pub fn outline(uri: &str, answers: &Answers, access: &Access) -> Result<Outline,
 impl Outline {
     /// Every song and release to ask for, each once.
     pub fn wanted(&self) -> Vec<String> {
-        let (tracks, releases): (&[String], &[String]) = match self {
+        let (tracks, releases, appears_on): (&[String], &[String], &[String]) = match self {
             Self::Artist {
-                tracks, releases, ..
-            } => (tracks, releases),
-            Self::Album { tracks, .. } => (&tracks[..tracks.len().min(MAX_TRACKS)], &[]),
+                tracks,
+                releases,
+                appears_on,
+                ..
+            } => (tracks, releases, appears_on),
+            Self::Album { tracks, .. } => (&tracks[..tracks.len().min(MAX_TRACKS)], &[], &[]),
         };
         let mut seen = HashSet::new();
         tracks
             .iter()
             .chain(releases)
+            .chain(appears_on)
             .filter(|uri| seen.insert(uri.as_str()))
             .take(MAX_ENTITIES)
             .cloned()
@@ -168,11 +178,21 @@ impl Outline {
 
     /// The page, from the second answer. A song or release that did not come is left out.
     pub fn fill(self, details: &Answers, access: &Access) -> Page {
+        let of_country = |uris: &[String]| -> Vec<Release> {
+            uris.iter()
+                .filter_map(|uri| {
+                    let found: metadata::Album = details.get(uri).ok()?;
+                    allowed(&found.restriction, &access.country)
+                        .then(|| release(uri, &found, &MIDDLE_FIRST))?
+                })
+                .collect()
+        };
         match self {
             Self::Artist {
                 artist,
                 tracks,
                 releases,
+                appears_on,
             } => Page::Artist {
                 artist,
                 tracks: tracks
@@ -182,16 +202,18 @@ impl Outline {
                         playable(&found, &access.country).then(|| track(uri, &found, None))?
                     })
                     .collect(),
-                releases: newest_first(
-                    releases
-                        .iter()
-                        .filter_map(|uri| {
-                            let found: metadata::Album = details.get(uri).ok()?;
-                            allowed(&found.restriction, &access.country)
-                                .then(|| release(uri, &found, &MIDDLE_FIRST))?
-                        })
-                        .collect(),
-                ),
+                // The artist's own first: Banana leaves out from the end what does not fit.
+                releases: newest_first(of_country(&releases))
+                    .into_iter()
+                    .chain(
+                        newest_first(of_country(&appears_on))
+                            .into_iter()
+                            .map(|release| Release {
+                                appears_on: true,
+                                ..release
+                            }),
+                    )
+                    .collect(),
             },
             Self::Album { album, tracks } => Page::Album {
                 tracks: tracks
@@ -224,14 +246,24 @@ fn top_tracks(artist: &metadata::Artist, country: &str) -> Vec<String> {
         .collect()
 }
 
-/// The releases to ask for. Spotify groups the editions of one release; the first of a group is the one to show.
+/// Spotify groups the editions of one release. The first of a group is the one to show.
+fn first(groups: &[metadata::AlbumGroup]) -> Vec<String> {
+    groups
+        .iter()
+        .filter_map(|group| uri_of("album", group.album.first()?.gid()))
+        .collect()
+}
+
+/// The releases of others to ask for, without any that is among the artist's `own`.
+fn appears_on(artist: &metadata::Artist, own: &[String]) -> Vec<String> {
+    unique(first(&artist.appears_on_group).into_iter())
+        .filter(|uri| !own.contains(uri))
+        .take(MAX_APPEARS_ON)
+        .collect()
+}
+
+/// The artist's own releases to ask for.
 fn releases(artist: &metadata::Artist) -> Vec<String> {
-    let first = |groups: &[metadata::AlbumGroup]| -> Vec<String> {
-        groups
-            .iter()
-            .filter_map(|group| uri_of("album", group.album.first()?.gid()))
-            .collect()
-    };
     let mut all = first(&artist.album_group);
     all.truncate(MAX_ALBUMS);
     all.extend(first(&artist.single_group));
@@ -306,6 +338,7 @@ fn release(uri: &str, found: &metadata::Album, sizes: &[Size]) -> Option<Release
         release_year: date.as_ref().map(|date| date[..4].to_owned()),
         release_date: date,
         track_count: u32::try_from(songs).ok().filter(|songs| *songs > 0),
+        appears_on: false,
         artists,
     })
 }
@@ -521,8 +554,28 @@ pub(crate) mod tests {
         }
     }
 
+    /// One release for each number, each with a second edition. The first edition is the one to show.
+    fn groups(numbers: &[u32]) -> Vec<AlbumGroup> {
+        numbers
+            .iter()
+            .map(|n| AlbumGroup {
+                album: [*n, n + 1000]
+                    .map(|n| Album {
+                        gid: gid(&made("album", n)),
+                        ..Default::default()
+                    })
+                    .to_vec(),
+                ..Default::default()
+            })
+            .collect()
+    }
+
     /// An artist with `songs` as the top songs of Poland, and `singles`.
     pub(crate) fn artist_answer(songs: &[u32], singles: &[u32]) -> Vec<u8> {
+        artist_with_guests(songs, singles, &[])
+    }
+
+    fn artist_with_guests(songs: &[u32], singles: &[u32], appears_on: &[u32]) -> Vec<u8> {
         let top = |country: &str, songs: &[u32]| TopTracks {
             country: Some(country.into()),
             track: songs
@@ -534,19 +587,8 @@ pub(crate) mod tests {
         let artist = metadata::Artist {
             portrait_group: images(),
             top_track: vec![top("US", &[]), top("PL", songs)],
-            single_group: singles
-                .iter()
-                .map(|n| AlbumGroup {
-                    // Two editions of one release. The first is the one to show.
-                    album: [*n, n + 1000]
-                        .map(|n| Album {
-                            gid: gid(&made("album", n)),
-                            ..Default::default()
-                        })
-                        .to_vec(),
-                    ..Default::default()
-                })
-                .collect(),
+            single_group: groups(singles),
+            appears_on_group: groups(appears_on),
             ..band()
         };
         answer(vec![found(ARTIST, &artist)])
@@ -674,6 +716,45 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn releases_of_others_come_after_the_artists_own_and_say_so() {
+        // 8 is among the artist's own too, so it is not repeated.
+        let body = artist_with_guests(&[], &[7, 8], &[8, 20, 21]);
+        let outline = outline_of(ARTIST, &body, "PL").unwrap();
+        assert_eq!(outline.wanted(), [7, 8, 20, 21].map(|n| made("album", n)));
+        let single = |name, year| record(name, (year, 1, 1), album::Type::SINGLE, 1);
+        let mut blocked = record("Not here", (2025, 1, 1), album::Type::ALBUM, 9);
+        blocked.restriction = vec![restriction(Country_restriction::CountriesForbidden(
+            "PL".into(),
+        ))];
+        let details = answer(vec![
+            found(&made("album", 7), &single("Own, older", 2001)),
+            found(&made("album", 8), &single("Own, newer", 2002)),
+            found(
+                &made("album", 20),
+                &record("Of another", (2024, 1, 1), album::Type::ALBUM, 9),
+            ),
+            found(&made("album", 21), &blocked),
+        ]);
+        let Page::Artist { releases, .. } =
+            outline.fill(&Answers::parse(&details).unwrap(), &access("PL"))
+        else {
+            panic!("an artist");
+        };
+        let shown: Vec<_> = releases
+            .iter()
+            .map(|one| (one.title.as_str(), one.appears_on))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("Own, newer", false),
+                ("Own, older", false),
+                ("Of another", true)
+            ]
+        );
+    }
+
+    #[test]
     fn an_album_page_keeps_the_order_of_the_album() {
         let outline = outline_of(ALBUM, &album_answer(), "PL").unwrap();
         assert_eq!(outline.wanted(), [made("track", 0), made("track", 1)]);
@@ -710,6 +791,16 @@ pub(crate) mod tests {
         assert_eq!(
             outline.unwrap().wanted().len(),
             MAX_TOP_TRACKS + MAX_WITH_SINGLES
+        );
+        // Guest releases have places of their own, so a long list of singles does not push them out.
+        let outline = outline_of(
+            ARTIST,
+            &artist_with_guests(&[1], &singles, &(500..600).collect::<Vec<_>>()),
+            "PL",
+        );
+        assert_eq!(
+            outline.unwrap().wanted().len(),
+            1 + MAX_WITH_SINGLES + MAX_APPEARS_ON
         );
 
         let release_of = |n: u32, kind| {
