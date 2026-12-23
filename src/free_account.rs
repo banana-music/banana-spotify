@@ -6,7 +6,8 @@
 //! ends that task instead. The session is of no use afterwards; [`crate::spotify::SpotifyRuntime`] drops it and removes
 //! the sign-in.
 //!
-//! This leans on the wording of the pinned `librespot`. The test below ends the test run when an update changes it.
+//! This leans on the wording of the pinned `librespot`. The test in `tests/free_account.rs` ends its run when an update
+//! changes it.
 
 use log::{Level, LevelFilter, Log, Metadata, Record};
 use std::panic::resume_unwind;
@@ -56,31 +57,4 @@ pub fn forget() {
 /// Whether Spotify said that the account of the newest session has no Premium.
 pub fn seen() -> bool {
     SEEN.load(Ordering::SeqCst)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use librespot_core::{Session, SessionConfig};
-    use std::panic::{AssertUnwindSafe, catch_unwind};
-
-    #[test]
-    fn an_account_without_premium_is_noticed_and_does_not_end_the_process() {
-        watch();
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let _current = runtime.enter();
-        let session = Session::new(SessionConfig::default(), None);
-        // The same check runs when Spotify's own message about the account arrives.
-        let told = |kind: &str| {
-            forget();
-            let set = AssertUnwindSafe(|| session.set_user_attribute("type", kind));
-            (catch_unwind(set).is_ok(), seen())
-        };
-        assert_eq!(told("free"), (false, true));
-        assert_eq!(told("premium"), (true, false));
-        assert_eq!(
-            session.get_user_attribute("type").as_deref(),
-            Some("premium")
-        );
-    }
 }
