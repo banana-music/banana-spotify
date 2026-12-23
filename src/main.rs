@@ -3,6 +3,7 @@
 //! Speaks the length-prefixed JSON protocol from `docs/addons.md` on stdin and stdout.
 //! Only protocol frames go to stdout; diagnostic lines go to stderr, which the host discards.
 
+use banana_spotify::free_account;
 use banana_spotify::memory::Page;
 use banana_spotify::playback::{Events, Playback};
 use banana_spotify::protocol::{
@@ -55,6 +56,7 @@ fn run() -> Result<(), String> {
     };
     send(&hello)?;
 
+    free_account::watch();
     let runtime = SpotifyRuntime::from_env()?;
     // Player events arrive on another thread. A write that fails there means Banana is gone, and the end of the input
     // ends the add-on.

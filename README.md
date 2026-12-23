@@ -68,7 +68,7 @@ Results map to Banana's `Track` contract: tracks without a valid 22-character ba
 - Live Spotify Premium sign-in, including whether Spotify accepts device codes for `librespot`'s default client id. If it does not, sign-in needs a different flow.
 - Live `login5` token exchange, and whether each service in the table above answers this add-on.
 - Artist and album pages with real data. The tests use answers made by hand from librespot's message definitions.
-- What happens with a Free account: librespot ends the process, so Banana says the add-on stopped.
+- What happens with a Free account. librespot ends the whole process for one. The add-on stops it from doing that, removes the sign-in and reports that it did not work. That is tested offline only.
 - Live track decryption and audio streaming with a real Spotify Premium account.
 - Audio output from inside a Windows AppContainer (`Banana.Addon.spotify-librespot` with only `internetClient`).
 
