@@ -60,7 +60,7 @@ Results map to Banana's `Track` contract: tracks without a valid 22-character ba
 ## Spike findings (2026-12-21)
 
 - `librespot 0.8.0` from crates.io does not compile on a fresh lockfile (`vergen 9.1.0` and `vergen-lib` mismatch). Pinned `librespot` `dev` at commit `15e02e86c72d96dd39d548e3749f00abe39ffdde` compiles cleanly on Windows x64 (Rust 1.97.1) using only `librespot-core`, `librespot-oauth`, and `librespot-playback` with `rustls-tls-webpki-roots` and `rodio-backend`, and without Connect or discovery crates.
-- Normal-process Windows audio works with `rodio 0.21.1` on `cpal 0.16.0` / WASAPI (tested with a 120 ms 440 Hz tone).
+- Normal-process Windows audio works with `rodio 0.21.1` on `cpal 0.16.0` / WASAPI (tested with a 120 ms 440 Hz tone). Inside an AppContainer, `cpal 0.16.0` as released ends the process when the sound thread starts, so `vendor/cpal` carries a one-line fix (see `vendor/README.md`).
 - Anonymous Spotify web tokens are blocked (`open.spotify.com/get_access_token` returns 403, `open.spotify.com/api/token` returns 400, and `oembed` omits the artist name). Signed-in `librespot` `login5` tokens avoid developer keys.
 
 ## What is untested
@@ -70,7 +70,6 @@ Results map to Banana's `Track` contract: tracks without a valid 22-character ba
 - Artist and album pages with real data. The tests use answers made by hand from librespot's message definitions.
 - What happens with a Free account. librespot ends the whole process for one. The add-on stops it from doing that, removes the sign-in and reports that it did not work. That is tested offline only.
 - Live track decryption and audio streaming with a real Spotify Premium account.
-- Audio output from inside a Windows AppContainer (`Banana.Addon.spotify-librespot` with only `internetClient`).
 
 ## Build and test
 
