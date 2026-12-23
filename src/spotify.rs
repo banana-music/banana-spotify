@@ -23,6 +23,7 @@ use serde::Deserialize;
 use tokio::task::JoinHandle;
 use url::Url;
 
+use crate::free_account;
 use crate::memory::{Memory, Page, Service};
 use crate::pages;
 use crate::protocol::{
@@ -42,6 +43,10 @@ const MAX_DURATION_MS: u64 = 86_400_000;
 const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 const SESSION_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long to wait for Spotify to say what kind of account a new session has. It says so right after the sign-in. When
+/// it stays silent the session is used, and [`SpotifyRuntime::status`] still hears of it later.
+const ACCOUNT_KIND_TIMEOUT: Duration = Duration::from_secs(3);
+const ACCOUNT_KIND_CHECK: Duration = Duration::from_millis(50);
 const MAX_AUDIO_CACHE_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_RETRY_AFTER_MS: u64 = 3_600_000;
 /// The most songs the Web API gives for one search.
@@ -812,6 +817,31 @@ impl AccountView {
     }
 }
 
+/// Connects `session`, and waits until it is known whether the account has Premium. Nothing but a sign-in works
+/// without it, so such a session is shut down and counts as a failure.
+async fn connect(
+    session: &Session,
+    credentials: Credentials,
+    store: bool,
+) -> Result<(), SpotifyFailure> {
+    free_account::forget();
+    tokio::time::timeout(SESSION_TIMEOUT, session.connect(credentials, store))
+        .await
+        .map_err(|_| SpotifyFailure::offline())?
+        .map_err(|error| SpotifyFailure::from_librespot(&error))?;
+    let known = async {
+        while !free_account::seen() && session.get_user_attribute("type").is_none() {
+            tokio::time::sleep(ACCOUNT_KIND_CHECK).await;
+        }
+    };
+    let _ = tokio::time::timeout(ACCOUNT_KIND_TIMEOUT, known).await;
+    if free_account::seen() {
+        session.shutdown();
+        return Err(SpotifyFailure::failed());
+    }
+    Ok(())
+}
+
 /// A sign-in the user has not finished yet. The task ends with a connected session, or without one.
 struct PendingSignIn {
     url: String,
@@ -928,6 +958,7 @@ impl SpotifyRuntime {
     /// What a `status` question gets: a finished sign-in is picked up here.
     pub fn status(&mut self) -> AccountView {
         self.finish_sign_in();
+        self.drop_free_account();
         if let Some(pending) = &self.pending {
             return AccountView::waiting(pending.url.clone(), pending.code.clone());
         }
@@ -974,10 +1005,7 @@ impl SpotifyRuntime {
             let token = oauth.poll_for_token_async(&auth).await.ok()?;
             let session = Session::new(SessionConfig::default(), Some(cache));
             let credentials = Credentials::with_access_token(token.access_token);
-            tokio::time::timeout(SESSION_TIMEOUT, session.connect(credentials, true))
-                .await
-                .ok()?
-                .ok()?;
+            connect(&session, credentials, true).await.ok()?;
             Some(session)
         });
         self.pending = Some(PendingSignIn {
@@ -1002,6 +1030,20 @@ impl SpotifyRuntime {
         if let Ok(Some(session)) = self.rt.block_on(pending.task) {
             self.replace_session(session);
         }
+    }
+
+    /// Signs out an account that Spotify said has no Premium. `librespot` stored its credentials before that was known,
+    /// and with them every later start would try it again. True when there was one.
+    fn drop_free_account(&mut self) -> bool {
+        // A sign-in still under way is judged when it has finished.
+        if self.pending.is_some() || !free_account::seen() {
+            return false;
+        }
+        // Tried again at the next question when the file cannot be removed now.
+        if self.sign_out().is_ok() {
+            free_account::forget();
+        }
+        true
     }
 
     /// Drops a waiting sign-in, shuts down any active session and removes stored credentials from
@@ -1055,6 +1097,9 @@ impl SpotifyRuntime {
     pub fn connected_session(&mut self) -> Result<Session, SpotifyFailure> {
         // A sign-in the user has just approved has its session already: connecting again would make a second one.
         self.finish_sign_in();
+        if self.drop_free_account() {
+            return Err(SpotifyFailure::failed());
+        }
         if let Some(session) = &self.session
             && !session.is_invalid()
         {
@@ -1070,12 +1115,11 @@ impl SpotifyRuntime {
             let _runtime = self.rt.enter();
             Session::new(SessionConfig::default(), Some(cache))
         };
-        self.rt
-            .block_on(async {
-                tokio::time::timeout(SESSION_TIMEOUT, session.connect(credentials, false)).await
-            })
-            .map_err(|_| SpotifyFailure::offline())?
-            .map_err(|error| SpotifyFailure::from_librespot(&error))?;
+        let connected = self.rt.block_on(connect(&session, credentials, false));
+        if self.drop_free_account() {
+            return Err(SpotifyFailure::failed());
+        }
+        connected?;
         self.replace_session(session.clone());
         Ok(session)
     }
