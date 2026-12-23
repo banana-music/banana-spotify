@@ -31,3 +31,11 @@ jobs:
         run: cargo test --locked
       - name: Release tool tests
         run: node --test tools/release-tools.test.mjs
+      - name: Licence list is current
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo metadata --format-version 1 --locked --filter-platform x86_64-pc-windows-msvc > target/metadata.json
+          if ($LASTEXITCODE) { throw 'cargo metadata failed' }
+          node tools/third-party-licenses.mjs target/metadata.json THIRD-PARTY-LICENSES.txt --check
+          if ($LASTEXITCODE) { throw 'THIRD-PARTY-LICENSES.txt is out of date' }

@@ -11,7 +11,7 @@ An optional add-on for [Banana](https://github.com/banana-music/banana) that con
 > Use at your own risk. Unofficial and not endorsed by Spotify. Needs Spotify Premium. Your account could be limited or banned.
 
 > [!NOTE]
-> Early work. Search, artist and album pages, track lookup, sign-in and playback are built and tested offline, not yet with a real Premium account. It needs a Banana build with add-on sign-in and playback. No release has been published yet.
+> Early work. Tested with one Premium account so far. For some accounts Spotify refuses to play songs through this add-on, and the add-on can't fix that. See [Known problems](#known-problems).
 
 ## What it does
 
@@ -23,13 +23,22 @@ An optional add-on for [Banana](https://github.com/banana-music/banana) that con
 
 ## Install
 
-Once a release is published:
-
 1. In Banana, open Settings (the Accounts tab), then the Add-ons group.
 2. Find Spotify (unofficial) and press Install.
 3. Turn it on. Newly installed add-ons start off.
 
-Before a release is published, the card shows Not installed with Install, and "Not published yet." appears only after you press Install. To remove it after installing, press Uninstall and then Confirm uninstall on the same card; that also deletes its data folder, including your sign-in.
+To remove it, press Uninstall and then Confirm uninstall on the same card. That also deletes its data folder, including your sign-in.
+
+## Known problems
+
+- For some accounts Spotify refuses the keys that songs need, so search and pages work but nothing plays. This is [librespot issue #1649](https://github.com/librespot-org/librespot/issues/1649), on Spotify's side. This add-on can't fix it.
+- The search query and the metadata service are undocumented, so Spotify can break them without notice.
+
+## What has been tested
+
+- One Premium account, on two PCs: sign-in, search, and artist and album pages.
+- Playback on one of those PCs.
+- A Free account only offline. librespot ends the whole process for one. The add-on stops it from doing that, removes the sign-in and reports that it did not work.
 
 ## For developers
 
@@ -63,14 +72,6 @@ Results map to Banana's `Track` contract: tracks without a valid 22-character ba
 - Normal-process Windows audio works with `rodio 0.21.1` on `cpal 0.16.0` / WASAPI (tested with a 120 ms 440 Hz tone). Inside an AppContainer, `cpal 0.16.0` as released ends the process when the sound thread starts, so `vendor/cpal` carries a one-line fix (see `vendor/README.md`).
 - Anonymous Spotify web tokens are blocked (`open.spotify.com/get_access_token` returns 403, `open.spotify.com/api/token` returns 400, and `oembed` omits the artist name). Signed-in `librespot` `login5` tokens avoid developer keys.
 
-## What is untested
-
-- Live Spotify Premium sign-in, including whether Spotify accepts device codes for `librespot`'s default client id. If it does not, sign-in needs a different flow.
-- Live `login5` token exchange, and whether each service in the table above answers this add-on.
-- Artist and album pages with real data. The tests use answers made by hand from librespot's message definitions.
-- What happens with a Free account. librespot ends the whole process for one. The add-on stops it from doing that, removes the sign-in and reports that it did not work. That is tested offline only.
-- Live track decryption and audio streaming with a real Spotify Premium account.
-
 ## Build and test
 
 Building requires Rust with the MSVC toolchain on Windows x64 (`rust-toolchain.toml` pins 1.97.1). All tests run offline.
@@ -87,8 +88,19 @@ node --test tools/release-tools.test.mjs
 Pushing a tag matching `v<version>` (for example `v0.1.0`) runs `.github/workflows/release.yml` as two jobs on `windows-latest`, with every GitHub Action pinned to a full commit SHA and the compiler pinned in `rust-toolchain.toml`.
 
 1. The `build` job runs with read-only permissions and no secrets. It executes `cargo test --locked`, builds `banana-spotify.exe` in release mode, and uploads only the executable artifact.
-2. The `release` job runs in the protected `release-sign` GitHub Environment. It downloads the executable, stages `bin/banana-spotify.exe` and `addon.json`, writes `banana-addon.json` (failing on tag/version mismatch or if sizes exceed 64 MiB per file or 128 MiB total), signs the exact index bytes with Ed25519 into `banana-addon.json.sig`, verifies the signature against `BANANA_ADDON_PUBLIC_KEY`, and uploads all four files as a draft GitHub release to be published by hand.
+2. The `release` job runs in the protected `release-sign` GitHub Environment. It downloads the executable, stages `bin/banana-spotify.exe` and `addon.json`, writes `banana-addon.json` (failing on tag/version mismatch or if sizes exceed 64 MiB per file or 128 MiB total), signs the exact index bytes with Ed25519 into `banana-addon.json.sig`, verifies the signature against `BANANA_ADDON_PUBLIC_KEY`, and uploads those four files plus `THIRD-PARTY-LICENSES.txt` as a draft GitHub release to be published by hand. Banana reads only the files the index names.
 
 The `release-sign` secret `BANANA_ADDON_SIGNING_KEY` holds the 32-byte Ed25519 private seed encoded as 64 hex characters or base64. The `release-sign` variable `BANANA_ADDON_PUBLIC_KEY` holds the matching 32-byte Ed25519 public key in the same format so a mismatched secret fails the job before uploading.
 
 For a local dry run, execute `powershell -File scripts/make-release.ps1` (optionally with `BANANA_ADDON_SIGNING_KEY` and `BANANA_ADDON_PUBLIC_KEY` set to a throwaway test pair). Local dry runs do not pass `--require-public-key`, though `sign-index.mjs` still verifies against `BANANA_ADDON_PUBLIC_KEY` when set. Output lands in `dist/` (gitignored) and nothing is uploaded.
+
+## Licences
+
+[THIRD-PARTY-LICENSES.txt](THIRD-PARTY-LICENSES.txt) lists every crate built into `banana-spotify.exe`, with its licence text. Each release carries a copy. After a change to `Cargo.lock`, write it again:
+
+```
+cargo metadata --format-version 1 --locked --filter-platform x86_64-pc-windows-msvc > target/metadata.json
+node tools/third-party-licenses.mjs target/metadata.json THIRD-PARTY-LICENSES.txt
+```
+
+CI and the release build fail when the file is out of date.
