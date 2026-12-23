@@ -24,6 +24,9 @@ use crate::spotify::parse_track_id;
 /// How often the player reports where it is while a track plays.
 const POSITION_INTERVAL: Duration = Duration::from_secs(1);
 
+/// A track that stops this far or more before its end did not run out: it could not be decoded any further.
+const EARLY_END_MS: u32 = 15_000;
+
 /// Where `playback` messages go.
 pub type Events = Arc<dyn Fn(AddonMessage) + Send + Sync>;
 
@@ -47,6 +50,8 @@ pub struct PlayTracker {
     numbered: Option<(u64, u32)>,
     duration: Option<(SpotifyUri, u32)>,
     playing: bool,
+    /// Where the newest numbered load was last heard of.
+    position_ms: u32,
     /// The player's thread ended because it could not open the audio output.
     broken: bool,
 }
@@ -92,6 +97,7 @@ impl PlayTracker {
                     && let Some(id) = self.loads.pop_front()
                 {
                     self.numbered = Some((*play_request_id, id));
+                    self.position_ms = 0;
                 }
                 return None;
             }
@@ -149,6 +155,20 @@ impl PlayTracker {
             .as_ref()
             .filter(|(known, _)| known == track)
             .map(|(_, duration)| (*duration).min(MAX_DURATION_MS));
+        // librespot says "end of track" for a track it cannot decode any further, too.
+        let state = match (state, duration_ms) {
+            (Ended, Some(duration)) if self.position_ms.saturating_add(EARLY_END_MS) < duration => {
+                Failed
+            }
+            _ => state,
+        };
+        if matches!(state, Ended | Failed) {
+            // The play is over. After a decoding error librespot stays in its playing state and says "end of track"
+            // again and again; only the first one may reach Banana, which stops an add-on that floods it.
+            self.current = None;
+        } else {
+            self.position_ms = position_ms;
+        }
         Some(AddonMessage::Playback {
             id,
             state,
@@ -199,9 +219,24 @@ impl Output {
         });
         let mut incoming = player.get_player_event_channel();
         let seen = Arc::clone(&tracker);
+        // Weak, so that this task does not keep the player and with it its own event channel alive.
+        let stopper = Arc::downgrade(&player);
         runtime.spawn(async move {
             while let Some(event) = incoming.recv().await {
-                let message = lock(&seen).event(&event);
+                let message = {
+                    let mut tracker = lock(&seen);
+                    let playing = tracker.current();
+                    let message = tracker.event(&event);
+                    // A play that is over is stopped, or a decoding error would keep the player busy with it. Under the
+                    // lock, so that this cannot reach the player after the load of the next play.
+                    if playing.is_some()
+                        && tracker.current().is_none()
+                        && let Some(player) = stopper.upgrade()
+                    {
+                        player.stop();
+                    }
+                    message
+                };
                 if let Some(message) = message {
                     events(message);
                 }
@@ -526,6 +561,38 @@ mod tests {
         assert_eq!(tracker.sink_failed(), None);
         tracker.loaded(5);
         assert!(tracker.is_broken());
+    }
+
+    #[test]
+    fn a_track_that_cannot_be_decoded_fails_once() {
+        let mut tracker = PlayTracker::default();
+        tracker.loaded(2);
+        tracker.event(&numbered(1));
+        tracker.duration = Some((uri(), 200_000));
+        tracker.event(&playing(1, 1_000));
+        let end = PlayerEvent::EndOfTrack {
+            play_request_id: 1,
+            track_id: uri(),
+        };
+        let Some(AddonMessage::Playback { state, .. }) = tracker.event(&end) else {
+            panic!("no answer");
+        };
+        assert_eq!(state, PlaybackState::Failed);
+        for _ in 0..1_000 {
+            assert_eq!(tracker.event(&end), None);
+        }
+
+        // The next play is not affected, and running out near the end is an ordinary end.
+        tracker.loaded(3);
+        tracker.event(&numbered(2));
+        tracker.event(&playing(2, 199_000));
+        let Some(AddonMessage::Playback { state, .. }) = tracker.event(&PlayerEvent::EndOfTrack {
+            play_request_id: 2,
+            track_id: uri(),
+        }) else {
+            panic!("no answer");
+        };
+        assert_eq!(state, PlaybackState::Ended);
     }
 
     #[test]
