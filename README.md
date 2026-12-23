@@ -16,8 +16,8 @@ An optional add-on for [Banana](https://github.com/banana-music/banana) that con
 ## What it does
 
 - Search Spotify from Banana's search bar and open Spotify tracks.
-- Open Spotify artist and album pages in Banana, with top songs, albums, singles and EPs.
-- Sign in from Banana's Settings: it shows a Spotify address and code, and your browser opens only when you press Open link.
+- Open Spotify artist and album pages in Banana, with top songs, albums, singles and EPs, and the albums of others an artist appears on.
+- Sign in from Banana's Settings. Banana opens a Spotify window for the add-on it installed. For a copy you put in by hand it shows Spotify's address and a code instead, and your browser opens only when you press Open link.
 - Play music with your Premium account inside Banana, with play, pause, resume, stop, seek, and volume controls.
 - Keep your sign-in inside the add-on's own sandboxed data folder (`BANANA_ADDON_DATA`). Signing out deletes the stored credentials and cached audio files.
 
@@ -51,7 +51,7 @@ The first two are undocumented and can change without notice. `src/search.rs` ho
 
 After a 429 the add-on sends nothing more to that service until the time Spotify named, or for 30 seconds. It keeps the last 32 pages in memory for 10 minutes and writes none of them to disk. Signing out empties them.
 
-`BANANA_ADDON_FEATURES` tells the add-on which optional fields this Banana reads. Without it, credited artists and release dates are left out.
+`BANANA_ADDON_FEATURES` tells the add-on which optional fields this Banana reads. Without it, credited artists, release dates and the albums of others are left out.
 
 Results map to Banana's `Track` contract: tracks without a valid 22-character base62 id, title, or artist are dropped, control characters are stripped, artwork is restricted to `https://i.scdn.co` or `https://mosaic.scdn.co`, duplicates are removed by id, and answers are capped at 50 tracks.
 

@@ -12,6 +12,10 @@ use log::{Level, LevelFilter, Log, Metadata, Record};
 use std::panic::resume_unwind;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+// `cargo test` ignores `panic` in a profile, so no test would notice.
+#[cfg(panic = "abort")]
+compile_error!("ending only the task needs a build that unwinds");
+
 const TARGET: &str = "librespot_core::session";
 const LINE: &str = "librespot does not support";
 
