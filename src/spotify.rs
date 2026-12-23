@@ -36,6 +36,7 @@ use crate::search;
 pub const DATA_DIR_ENV: &str = "BANANA_ADDON_DATA";
 const CREDENTIALS_SUBDIR: &str = "credentials";
 const AUDIO_SUBDIR: &str = "audio";
+const TEMP_SUBDIR: &str = "temp";
 const CREDENTIALS_FILE: &str = "credentials.json";
 const SPOTIFY_ID_LEN: usize = 22;
 const MAX_FIELD_BYTES: usize = 512;
@@ -118,6 +119,10 @@ pub struct AddonPaths {
     pub root: PathBuf,
     pub credentials_dir: PathBuf,
     pub audio_dir: PathBuf,
+    /// Where `librespot` writes each song while it downloads. Its default, `std::env::temp_dir()`, does not exist inside
+    /// Banana's sandbox: Windows builds an AppContainer's temp path from `LOCALAPPDATA`, which Banana sets to the
+    /// container's own folder, so the path names that folder twice.
+    pub temp_dir: PathBuf,
 }
 
 impl AddonPaths {
@@ -132,8 +137,17 @@ impl AddonPaths {
         Ok(Self {
             credentials_dir: root.join(CREDENTIALS_SUBDIR),
             audio_dir: root.join(AUDIO_SUBDIR),
+            temp_dir: root.join(TEMP_SUBDIR),
             root,
         })
+    }
+
+    /// The session settings for this add-on: `librespot`'s defaults with the temp folder inside `BANANA_ADDON_DATA`.
+    pub fn session_config(&self) -> SessionConfig {
+        SessionConfig {
+            tmp_dir: self.temp_dir.clone(),
+            ..SessionConfig::default()
+        }
     }
 
     /// Reads `BANANA_ADDON_DATA` from the process environment, if set and absolute.
@@ -145,6 +159,7 @@ impl AddonPaths {
     pub fn ensure_dirs(&self) -> io::Result<()> {
         fs::create_dir_all(&self.credentials_dir)?;
         fs::create_dir_all(&self.audio_dir)?;
+        fs::create_dir_all(&self.temp_dir)?;
         Ok(())
     }
 
@@ -204,7 +219,7 @@ impl AccountStore {
         sanitize_display(creds.username.as_deref()?)
     }
 
-    /// Removes stored `librespot` credentials and cached audio files from `BANANA_ADDON_DATA`.
+    /// Removes stored `librespot` credentials, cached audio files and half-downloaded songs from `BANANA_ADDON_DATA`.
     pub fn clear_credentials(&self) -> io::Result<()> {
         let Some(paths) = &self.paths else {
             return Ok(());
@@ -213,8 +228,10 @@ impl AccountStore {
         if file.exists() {
             remove_file_if_present(&file)?;
         }
-        if paths.audio_dir.is_dir() {
-            remove_dir_contents(&paths.audio_dir)?;
+        for dir in [&paths.audio_dir, &paths.temp_dir] {
+            if dir.is_dir() {
+                remove_dir_contents(dir)?;
+            }
         }
         Ok(())
     }
@@ -985,6 +1002,7 @@ impl SpotifyRuntime {
             )));
         }
         let cache = self.cache()?;
+        let config = self.session_config()?;
         let client_id = SessionConfig::default().client_id;
         let oauth = DeviceAuthClientBuilder::new(&client_id, OAUTH_SCOPES.to_vec())
             .build()
@@ -1003,7 +1021,7 @@ impl SpotifyRuntime {
         let code = Some(auth.user_code().to_owned()).filter(|code| is_user_code(code));
         let task = self.rt.spawn(async move {
             let token = oauth.poll_for_token_async(&auth).await.ok()?;
-            let session = Session::new(SessionConfig::default(), Some(cache));
+            let session = Session::new(config, Some(cache));
             let credentials = Credentials::with_access_token(token.access_token);
             connect(&session, credentials, true).await.ok()?;
             Some(session)
@@ -1079,6 +1097,14 @@ impl SpotifyRuntime {
         })
     }
 
+    fn session_config(&self) -> Result<SessionConfig, SpotifyFailure> {
+        Ok(self
+            .account
+            .paths()
+            .ok_or_else(SpotifyFailure::failed)?
+            .session_config())
+    }
+
     fn cache(&self) -> Result<Cache, SpotifyFailure> {
         self.account
             .paths()
@@ -1110,10 +1136,11 @@ impl SpotifyRuntime {
             .load_credentials()
             .ok_or_else(SpotifyFailure::failed)?;
         let cache = self.cache()?;
+        let config = self.session_config()?;
         // `Session::new` needs the runtime to be current.
         let session = {
             let _runtime = self.rt.enter();
-            Session::new(SessionConfig::default(), Some(cache))
+            Session::new(config, Some(cache))
         };
         let connected = self.rt.block_on(connect(&session, credentials, false));
         if self.drop_free_account() {
@@ -1240,6 +1267,9 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let paths = AddonPaths::new(dir.clone()).unwrap();
         paths.ensure_dirs().unwrap();
+        // librespot downloads into the add-on's own folder, never into `std::env::temp_dir()`.
+        assert_eq!(paths.session_config().tmp_dir, dir.join("temp"));
+        assert!(paths.temp_dir.is_dir());
         let store = AccountStore::with_paths(paths.clone());
         assert_eq!(store.cached_username(), None);
 
