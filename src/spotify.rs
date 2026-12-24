@@ -572,7 +572,7 @@ impl<H: SpotifyHttp> SpotifyClient<H> {
 
     /// One page of the account's liked songs, the handle of the page after it, and whether the list goes on past what the
     /// add-on can reach. `cursor` is the `next` of the page before, or none for the first; `account` is
-    /// [`Memory::account`]. Each handle works once, and none from before a sign-out does.
+    /// [`Memory::account`]. A handle works again after a failure, and none from before a sign-out does.
     pub fn likes(
         &self,
         cursor: Option<&str>,
@@ -585,13 +585,14 @@ impl<H: SpotifyHttp> SpotifyClient<H> {
                 library::first_path(username).ok_or_else(SpotifyFailure::failed)?,
                 0,
             ),
-            // A handle that names nothing was made up, used already, or belongs to a sign-in that has ended.
+            // A handle that names nothing was made up, pushed out by newer ones or made before a sign-out. That is not a
+            // sign-out now: the answer is `notFound`, and Banana starts the list again.
             Some(handle) => {
                 let place = library::is_handle(handle)
                     .then(|| self.memory.cursor(handle))
                     .flatten()
                     .filter(|place| place.account == account)
-                    .ok_or_else(SpotifyFailure::signed_out)?;
+                    .ok_or_else(SpotifyFailure::not_found)?;
                 (place.path, place.skip)
             }
         };
@@ -619,10 +620,6 @@ impl<H: SpotifyHttp> SpotifyClient<H> {
         } else {
             pages::liked(&uris, &self.metadata(&uris, access)?, access)
         };
-        // Only now is the page there: after a failure above, Try again sends the same handle and it still works.
-        if let Some(handle) = cursor {
-            self.memory.used_cursor(handle);
-        }
         Ok((tracks, next, unreachable))
     }
 
@@ -1310,7 +1307,13 @@ mod tests {
         let http = FakeHttp::default()
             .then(200, context.clone())
             .then(200, nothing.clone())
+            // Page 2: the list fails, then its details fail, then Spotify asks to wait, then it comes, twice.
             .with(Err(SpotifyFailure::offline()))
+            .then(200, context.clone())
+            .then(500, "")
+            .limited(Some("1"))
+            .then(200, context.clone())
+            .then(200, nothing.clone())
             .then(200, context)
             .then(200, nothing);
         let client = SpotifyClient::new(http);
@@ -1318,18 +1321,30 @@ mod tests {
         let (_, next, _) = client.likes(None, account, "nate", &access()).unwrap();
         let handle = next.expect("31 songs make two pages");
         assert!(!handle.contains("nate"));
-        let offline = client.likes(Some(&handle), account, "nate", &access());
-        assert_eq!(offline.unwrap_err().code, ErrorCode::Offline);
-        // Try again works, and then the handle is used up.
-        let (_, next, _) = client
-            .likes(Some(&handle), account, "nate", &access())
-            .unwrap();
-        assert_eq!(next, None);
-        let again = client.likes(Some(&handle), account, "nate", &access());
-        assert_eq!(again.unwrap_err().code, ErrorCode::SignedOut);
-        let urls = client.http.urls();
-        assert_eq!(urls.len(), 5, "nothing is asked for a used handle");
-        assert!(urls[0].ends_with("/context-resolve/v1/spotify:user:nate:collection"));
+        let code = |result: Result<_, SpotifyFailure>| result.map(|_| ()).unwrap_err().code;
+        let page2 = || client.likes(Some(&handle), account, "nate", &access());
+        assert_eq!(code(page2()), ErrorCode::Offline);
+        assert_eq!(code(page2()), ErrorCode::Failed, "the details failed");
+        assert_eq!(code(page2()), ErrorCode::RateLimited);
+        // Spotify said to wait a second; the handle is still good afterwards.
+        client
+            .memory
+            .limited(Service::Metadata, Some(0), Instant::now());
+        thread::sleep(Duration::from_millis(5));
+        let first = page2().unwrap();
+        let second = page2().unwrap();
+        assert_eq!(first, second, "the same songs each time");
+        assert_eq!(first.1, None);
+        // A handle that names nothing is not a sign-out.
+        let made_up = client.likes(Some(&"0".repeat(32)), account, "nate", &access());
+        assert_eq!(code(made_up), ErrorCode::NotFound);
+        client.memory.sign_out();
+        assert_eq!(code(page2()), ErrorCode::NotFound, "nor after a sign-out");
+        assert_eq!(
+            client.http.urls().len(),
+            10,
+            "nothing is asked for a handle that names nothing"
+        );
     }
 
     const PATHFINDER_SONG: &str = r#"{"data":{"searchV2":{"tracksV2":{"items":[{"item":{"data":{

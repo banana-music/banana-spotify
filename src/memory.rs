@@ -112,17 +112,12 @@ impl Memory {
         Some(handle)
     }
 
-    /// The place `handle` stands for. A handle that was changed, made up, used for a page that came, or handed out before
-    /// a sign-out names nothing. It stays until [`Memory::used_cursor`], so a page that failed can be asked for again.
+    /// The place `handle` stands for. It works as often as Banana asks, so a page that failed can be asked for again. A
+    /// handle that was changed, made up, pushed out by newer ones or handed out before a sign-out names nothing.
     pub fn cursor(&self, handle: &str) -> Option<Cursor> {
         let inner = self.lock();
         let (_, cursor) = inner.cursors.iter().find(|(kept, _)| kept == handle)?;
         (cursor.account == inner.account).then(|| cursor.clone())
-    }
-
-    /// The page of `handle` came: the handle names nothing from now on.
-    pub fn used_cursor(&self, handle: &str) {
-        self.lock().cursors.retain(|(kept, _)| kept != handle);
     }
 
     /// Fails while `service` still wants to be left alone.
