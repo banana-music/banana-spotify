@@ -7,7 +7,7 @@ use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use librespot_core::{Session, SpotifyUri};
 use librespot_playback::{
@@ -18,6 +18,7 @@ use librespot_playback::{
 };
 use tokio::runtime::Handle;
 
+use crate::free_account;
 use crate::protocol::{AddonMessage, ErrorCode, MAX_DURATION_MS, PlaybackState};
 use crate::spotify::parse_track_id;
 
@@ -26,6 +27,26 @@ const POSITION_INTERVAL: Duration = Duration::from_secs(1);
 
 /// A track that stops this far or more before its end did not run out: it could not be decoded any further.
 const EARLY_END_MS: u32 = 15_000;
+
+/// How many more times a play that could not be loaded is loaded again. `librespot` waits only 1.5 s for a song's key and
+/// then gives up on the load, which can happen to the first play after connecting.
+const RETRIES: u8 = 2;
+/// The pause before a play is loaded again.
+const RETRY_PAUSE: Duration = Duration::from_millis(750);
+/// No new try starts this long after the first load: Banana gives a play 20 s to start.
+const RETRY_WINDOW: Duration = Duration::from_secs(12);
+
+/// What the play Banana asked for last needs to be loaded again.
+#[derive(Debug)]
+struct Load {
+    uri: SpotifyUri,
+    position_ms: u32,
+    paused: bool,
+    tries: u8,
+    first: Instant,
+    /// [`free_account::keys_refused`] when the play was asked for. A higher count means Spotify refused a key since.
+    refused: u64,
+}
 
 /// Where `playback` messages go.
 pub type Events = Arc<dyn Fn(AddonMessage) + Send + Sync>;
@@ -54,12 +75,76 @@ pub struct PlayTracker {
     position_ms: u32,
     /// The player's thread ended because it could not open the audio output.
     broken: bool,
+    /// How to load the current play again, when it is known.
+    load: Option<Load>,
+    /// The current play has played.
+    started: bool,
+    /// The current play is to be loaded again ([`PlayTracker::take_retry`]).
+    retry: Option<u32>,
 }
 
 impl PlayTracker {
     pub fn loaded(&mut self, id: u32) {
         self.current = Some(id);
         self.loads.push_back(id);
+        self.load = None;
+        self.started = false;
+        self.retry = None;
+    }
+
+    /// [`PlayTracker::loaded`], noting how to load the play again if it fails before it starts. `refused` is
+    /// [`free_account::keys_refused`] now.
+    fn loaded_from(
+        &mut self,
+        id: u32,
+        uri: SpotifyUri,
+        position_ms: u32,
+        paused: bool,
+        refused: u64,
+    ) {
+        self.loaded(id);
+        self.load = Some(Load {
+            uri,
+            position_ms,
+            paused,
+            tries: 0,
+            first: Instant::now(),
+            refused,
+        });
+    }
+
+    /// The play to load again, once: set when a play could not be loaded and still has tries left.
+    pub fn take_retry(&mut self) -> Option<u32> {
+        self.retry.take()
+    }
+
+    /// Notes another load of play `id` and returns what to load, unless Banana has stopped or replaced the play since.
+    fn reload(&mut self, id: u32) -> Option<(SpotifyUri, u32, bool)> {
+        if self.current != Some(id) || self.broken {
+            return None;
+        }
+        let load = self.load.as_ref()?;
+        let what = (load.uri.clone(), load.position_ms, load.paused);
+        self.loads.push_back(id);
+        Some(what)
+    }
+
+    /// Banana paused or resumed play `id`: a load of it again starts the same way.
+    fn set_paused(&mut self, id: u32, paused: bool) {
+        if self.current == Some(id)
+            && let Some(load) = &mut self.load
+        {
+            load.paused = paused;
+        }
+    }
+
+    /// Banana moved play `id`: a load of it again starts there.
+    fn set_position(&mut self, id: u32, position_ms: u32) {
+        if self.current == Some(id)
+            && let Some(load) = &mut self.load
+        {
+            load.position_ms = position_ms;
+        }
     }
 
     pub fn stopped(&mut self) {
@@ -89,7 +174,15 @@ impl PlayTracker {
 
     /// The `playback` message for one player event, if it says something about the current play.
     pub fn event(&mut self, event: &PlayerEvent) -> Option<AddonMessage> {
+        self.event_with(event, free_account::keys_refused())
+    }
+
+    /// [`PlayTracker::event`], with `refused` as [`free_account::keys_refused`]. A play that could not be loaded before
+    /// it ever played is not failed while it has tries left: [`PlayTracker::take_retry`] names it instead. Not when
+    /// Spotify refused a song key since the play was asked for, because a refusal stays a refusal.
+    fn event_with(&mut self, event: &PlayerEvent, refused: u64) -> Option<AddonMessage> {
         use PlaybackState::{Ended, Failed, Paused, Playing};
+        let unavailable = matches!(event, PlayerEvent::Unavailable { .. });
         let (state, request, track, position_ms) = match event {
             PlayerEvent::PlayRequestIdChanged { play_request_id } => {
                 // The player announces the same number again when it reloads a track to seek in it.
@@ -148,6 +241,20 @@ impl PlayTracker {
         let (number, id) = self.numbered?;
         if number != request || self.current != Some(id) {
             return None;
+        }
+        if unavailable
+            && !self.started
+            && let Some(load) = &mut self.load
+            && load.tries < RETRIES
+            && load.first.elapsed() < RETRY_WINDOW
+            && load.refused == refused
+        {
+            load.tries += 1;
+            self.retry = Some(id);
+            return None;
+        }
+        if state == Playing {
+            self.started = true;
         }
         self.playing = state == Playing;
         let duration_ms = self
@@ -223,7 +330,7 @@ impl Output {
         let stopper = Arc::downgrade(&player);
         runtime.spawn(async move {
             while let Some(event) = incoming.recv().await {
-                let message = {
+                let (message, retry) = {
                     let mut tracker = lock(&seen);
                     let playing = tracker.current();
                     let message = tracker.event(&event);
@@ -235,10 +342,26 @@ impl Output {
                     {
                         player.stop();
                     }
-                    message
+                    (message, tracker.take_retry())
                 };
                 if let Some(message) = message {
                     events(message);
+                }
+                if let Some(id) = retry {
+                    let tracker = Arc::clone(&seen);
+                    let player = stopper.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(RETRY_PAUSE).await;
+                        let Some(player) = player.upgrade() else {
+                            return;
+                        };
+                        // Under the lock, like a new play's load: either this load comes first or it is skipped,
+                        // because Banana stopped or replaced the play.
+                        let mut tracker = lock(&tracker);
+                        if let Some((uri, position_ms, paused)) = tracker.reload(id) {
+                            player.load(uri, !paused, position_ms);
+                        }
+                    });
                 }
             }
         });
@@ -331,7 +454,13 @@ impl Playback {
         // Noted before the load so that the number the player announces for it finds this id.
         let broken = {
             let mut tracker = lock(&output.tracker);
-            tracker.loaded(id);
+            tracker.loaded_from(
+                id,
+                wanted.uri.clone(),
+                wanted.position_ms,
+                wanted.paused,
+                free_account::keys_refused(),
+            );
             tracker.is_broken()
         };
         if broken {
@@ -360,6 +489,7 @@ impl Playback {
         if let Some(wanted) = self.waiting(id) {
             wanted.paused = true;
         } else if let Some(output) = self.current(id) {
+            lock(&output.tracker).set_paused(id, true);
             output.player.pause();
         }
     }
@@ -368,6 +498,7 @@ impl Playback {
         if let Some(wanted) = self.waiting(id) {
             wanted.paused = false;
         } else if let Some(output) = self.current(id) {
+            lock(&output.tracker).set_paused(id, false);
             output.player.play();
         }
     }
@@ -376,6 +507,7 @@ impl Playback {
         if let Some(wanted) = self.waiting(id) {
             wanted.position_ms = position_ms;
         } else if let Some(output) = self.current(id) {
+            lock(&output.tracker).set_position(id, position_ms);
             output.player.seek(position_ms);
         }
     }
@@ -623,5 +755,104 @@ mod tests {
             }),
             said(1, PlaybackState::Failed, 0)
         );
+    }
+
+    fn unavailable(request: u64) -> PlayerEvent {
+        PlayerEvent::Unavailable {
+            play_request_id: request,
+            track_id: uri(),
+        }
+    }
+
+    #[test]
+    fn a_play_that_could_not_be_loaded_is_loaded_again_twice_before_it_fails() {
+        let mut tracker = PlayTracker::default();
+        tracker.loaded_from(4, uri(), 2_000, false, 0);
+        tracker.event_with(&numbered(1), 0);
+        assert_eq!(tracker.event_with(&unavailable(1), 0), None);
+        assert_eq!(tracker.take_retry(), Some(4));
+        assert_eq!(tracker.take_retry(), None);
+        // Banana moved and paused the play in the meantime: the next load starts that way.
+        tracker.set_position(4, 9_000);
+        tracker.set_paused(4, true);
+        assert_eq!(tracker.reload(4), Some((uri(), 9_000, true)));
+        tracker.event_with(&numbered(2), 0);
+        assert_eq!(tracker.event_with(&unavailable(2), 0), None);
+        assert_eq!(tracker.take_retry(), Some(4));
+        assert!(tracker.reload(4).is_some());
+        tracker.event_with(&numbered(3), 0);
+        assert_eq!(
+            tracker.event_with(&unavailable(3), 0),
+            said(4, PlaybackState::Failed, 0)
+        );
+        assert_eq!(tracker.take_retry(), None);
+        assert_eq!(tracker.current(), None);
+    }
+
+    #[test]
+    fn a_play_loaded_again_that_starts_is_reported_as_usual() {
+        let mut tracker = PlayTracker::default();
+        tracker.loaded_from(5, uri(), 0, false, 0);
+        tracker.event_with(&numbered(1), 0);
+        assert_eq!(tracker.event_with(&unavailable(1), 0), None);
+        assert_eq!(tracker.take_retry(), Some(5));
+        assert!(tracker.reload(5).is_some());
+        tracker.event_with(&numbered(2), 0);
+        assert_eq!(
+            tracker.event_with(&playing(2, 0), 0),
+            said(5, PlaybackState::Playing, 0)
+        );
+        // Once it has played, a failure is final.
+        assert_eq!(
+            tracker.event_with(&unavailable(2), 0),
+            said(5, PlaybackState::Failed, 0)
+        );
+        assert_eq!(tracker.take_retry(), None);
+    }
+
+    #[test]
+    fn a_refused_key_fails_the_play_at_once() {
+        let mut tracker = PlayTracker::default();
+        tracker.loaded_from(6, uri(), 0, false, 3);
+        tracker.event_with(&numbered(1), 3);
+        assert_eq!(
+            tracker.event_with(&unavailable(1), 4),
+            said(6, PlaybackState::Failed, 0)
+        );
+        assert_eq!(tracker.take_retry(), None);
+    }
+
+    #[test]
+    fn a_stopped_or_replaced_play_is_not_loaded_again() {
+        let mut tracker = PlayTracker::default();
+        tracker.loaded_from(7, uri(), 0, false, 0);
+        tracker.event_with(&numbered(1), 0);
+        assert_eq!(tracker.event_with(&unavailable(1), 0), None);
+        assert_eq!(tracker.take_retry(), Some(7));
+        tracker.stopped();
+        assert_eq!(tracker.reload(7), None);
+        tracker.loaded_from(8, uri(), 0, false, 0);
+        assert_eq!(tracker.reload(7), None);
+        // Controls for the old play change nothing for the new one.
+        tracker.set_paused(7, true);
+        tracker.set_position(7, 5_000);
+        assert_eq!(tracker.reload(8), Some((uri(), 0, false)));
+    }
+
+    #[test]
+    fn no_new_try_starts_late_in_the_play() {
+        let mut tracker = PlayTracker::default();
+        tracker.loaded_from(9, uri(), 0, false, 0);
+        if let Some(load) = &mut tracker.load {
+            load.first = Instant::now()
+                .checked_sub(RETRY_WINDOW + Duration::from_secs(1))
+                .unwrap();
+        }
+        tracker.event_with(&numbered(1), 0);
+        assert_eq!(
+            tracker.event_with(&unavailable(1), 0),
+            said(9, PlaybackState::Failed, 0)
+        );
+        assert_eq!(tracker.take_retry(), None);
     }
 }
