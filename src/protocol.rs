@@ -21,7 +21,17 @@ pub const MAX_QUERY_BYTES: usize = 120;
 pub const MAX_URL_BYTES: usize = 500;
 pub const MAX_USER_CODE_CHARS: usize = 32;
 pub const MAX_DURATION_MS: u32 = 24 * 60 * 60 * 1000;
-pub const CAPABILITIES: [&str; 5] = ["search", "resolve", "browse", "account", "play"];
+pub const CAPABILITIES: [&str; 6] = ["search", "resolve", "browse", "account", "play", "library"];
+/// The longest `next` cursor Banana takes back.
+pub const MAX_CURSOR_BYTES: usize = 400;
+
+/// Whether `value` is a cursor Banana takes: printable ASCII without quotes or angle brackets.
+pub fn is_cursor(value: &str) -> bool {
+    (1..=MAX_CURSOR_BYTES).contains(&value.len())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !matches!(b, b'<' | b'>' | b'"' | b'\''))
+}
 
 /// The optional fields the Banana that started this add-on reads. Banana names them in `BANANA_ADDON_FEATURES`, one word
 /// each. A Banana that does not know a field refuses the whole message, so it only goes out when its word is there.
@@ -111,6 +121,13 @@ pub enum HostMessage {
         id: u32,
         action: AccountAction,
     },
+    /// One page of a list of the signed-in account. `cursor` is the `next` of the page before.
+    Library {
+        id: u32,
+        list: LibraryList,
+        #[serde(default)]
+        cursor: Option<String>,
+    },
     /// Start a track. `id` names this play: every later playback message and event carries it.
     Play {
         id: u32,
@@ -152,6 +169,16 @@ pub enum PlaybackState {
 pub enum FailReason {
     /// Spotify refused the song's key. Banana can then play the account's songs another way.
     KeyRefused,
+}
+
+/// The lists Banana can ask for. This add-on has liked songs only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LibraryList {
+    Likes,
+    Playlists,
+    LikedPlaylists,
+    Following,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -283,6 +310,16 @@ pub enum AddonMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         user_code: Option<String>,
     },
+    /// A page of liked songs, newest first. `next` asks for the page after; it is left out after the last one.
+    Library {
+        id: u32,
+        tracks: Vec<Track>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next: Option<String>,
+        /// The list goes on past what the add-on could reach.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        incomplete: bool,
+    },
     /// What the play `id` is doing.
     Playback {
         id: u32,
@@ -316,6 +353,8 @@ pub enum ErrorCode {
     NotFound,
     Unsupported,
     Failed,
+    /// Only in answer to `library`: nobody is signed in, or Spotify no longer takes the sign-in.
+    SignedOut,
 }
 
 fn tracks_fit(tracks: &[Track]) -> bool {
@@ -339,7 +378,7 @@ impl AddonMessage {
             collections.retain(|one| !one.appears_on);
         }
         let (tracks, releases): (&mut [Track], &mut [Release]) = match &mut self {
-            Self::Results { tracks, .. } => (tracks, &mut []),
+            Self::Results { tracks, .. } | Self::Library { tracks, .. } => (tracks, &mut []),
             Self::Artist {
                 tracks,
                 collections,
@@ -375,6 +414,9 @@ impl AddonMessage {
                     && name.as_ref().is_none_or(|n| n.chars().count() <= 60)
             }
             Self::Results { tracks, .. } => tracks_fit(tracks),
+            Self::Library { tracks, next, .. } => {
+                tracks_fit(tracks) && next.as_deref().is_none_or(is_cursor)
+            }
             Self::Artist {
                 tracks,
                 collections,
@@ -437,6 +479,8 @@ pub fn decode_host(body: &[u8]) -> Result<HostMessage, FrameError> {
         Some("resolve") => &["type", "id", "url"],
         Some("artist" | "collection") => &["type", "id", "ref"],
         Some("account") => &["type", "id", "action"],
+        Some("library") if object.contains_key("cursor") => &["type", "id", "list", "cursor"],
+        Some("library") => &["type", "id", "list"],
         Some("play") => &["type", "id", "track", "positionMs"],
         Some("pause" | "resume" | "stop") => &["type", "id"],
         Some("seek") => &["type", "id", "positionMs"],
@@ -752,6 +796,101 @@ mod tests {
             format!(r#"{head}"trackCount":4}}]}}"#)
         );
         assert_eq!(Features::parse("artistsreleaseDate"), Features::default());
+    }
+
+    #[test]
+    fn library_frames_match_host_contract() {
+        assert_eq!(
+            decode_host(br#"{"type":"library","id":12,"list":"likes"}"#).unwrap(),
+            HostMessage::Library {
+                id: 12,
+                list: LibraryList::Likes,
+                cursor: None
+            }
+        );
+        assert_eq!(
+            decode_host(
+                br#"{"type":"library","id":13,"list":"likedPlaylists","cursor":"1.30./a"}"#
+            )
+            .unwrap(),
+            HostMessage::Library {
+                id: 13,
+                list: LibraryList::LikedPlaylists,
+                cursor: Some("1.30./a".into())
+            }
+        );
+        for bad in [
+            r#"{"type":"library","id":1}"#,
+            r#"{"type":"library","id":1,"list":"albums"}"#,
+            r#"{"type":"library","id":1,"list":"likes","more":1}"#,
+        ] {
+            assert_eq!(
+                decode_host(bad.as_bytes()),
+                Err(FrameError::Malformed),
+                "{bad}"
+            );
+        }
+
+        let song = Track {
+            id: "spotify:track:4cOdK2wGLETKBW3PvgPWqT".into(),
+            title: "Song".into(),
+            artist: "Band".into(),
+            album: None,
+            duration_ms: Some(1000),
+            permalink: None,
+            artwork_url: None,
+            artists: vec![Credit {
+                id: "spotify:artist:0OdUWJ0sBjDrqHygGUXeCF".into(),
+                name: "Band".into(),
+            }],
+        };
+        let page = AddonMessage::Library {
+            id: 12,
+            tracks: vec![song],
+            next: Some("1.30./a".into()),
+            incomplete: false,
+        };
+        let body = |message: AddonMessage, features| {
+            let frame = encode_frame(&message.for_features(features)).unwrap();
+            String::from_utf8(frame[4..].to_vec()).unwrap()
+        };
+        let head = r#"{"type":"library","id":12,"tracks":[{"id":"spotify:track:4cOdK2wGLETKBW3PvgPWqT","title":"Song","artist":"Band","durationMs":1000"#;
+        assert_eq!(
+            body(page.clone(), Features::parse("artists")),
+            format!(
+                r#"{head},"artists":[{{"id":"spotify:artist:0OdUWJ0sBjDrqHygGUXeCF","name":"Band"}}]}}],"next":"1.30./a"}}"#
+            )
+        );
+        assert_eq!(
+            body(page.clone(), Features::default()),
+            format!(r#"{head}}}],"next":"1.30./a"}}"#)
+        );
+        let last = AddonMessage::Library {
+            id: 12,
+            tracks: Vec::new(),
+            next: None,
+            incomplete: true,
+        };
+        assert_eq!(
+            body(last, Features::default()),
+            r#"{"type":"library","id":12,"tracks":[],"incomplete":true}"#
+        );
+        let bad_next = AddonMessage::Library {
+            id: 12,
+            tracks: Vec::new(),
+            next: Some("a\"b".into()),
+            incomplete: false,
+        };
+        assert_eq!(encode_frame(&bad_next), Err(FrameError::Malformed));
+        let signed_out = AddonMessage::Error {
+            id: 12,
+            code: ErrorCode::SignedOut,
+            retry_after_ms: None,
+        };
+        assert_eq!(
+            body(signed_out, Features::default()),
+            r#"{"type":"error","id":12,"code":"signedOut"}"#
+        );
     }
 
     #[test]

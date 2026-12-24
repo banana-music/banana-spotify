@@ -6,7 +6,7 @@ use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
-const HELLO_REPLY: &str = r#"{"type":"hello","protocol":1,"capabilities":["search","resolve","browse","account","play"],"name":"Spotify (unofficial)"}"#;
+const HELLO_REPLY: &str = r#"{"type":"hello","protocol":1,"capabilities":["search","resolve","browse","account","play","library"],"name":"Spotify (unofficial)"}"#;
 
 fn start(data_dir: &Path) -> Child {
     Command::new(env!("CARGO_BIN_EXE_banana-spotify"))
@@ -149,6 +149,27 @@ fn hello_account_search_resolve_and_shutdown_round_trip_cleanly() {
         send(
             &mut stdin,
             &format!(r#"{{"type":"{kind}","id":{id},"ref":"{target}"}}"#),
+        );
+        assert_eq!(
+            recv(&mut stdout),
+            format!(r#"{{"type":"error","id":{id},"code":"{code}"}}"#)
+        );
+    }
+
+    // Liked songs: signed out there is nobody to read them of, and the other lists are not read at all.
+    for (id, request, code) in [
+        (13, r#""list":"likes""#, "signedOut"),
+        (
+            14,
+            r#""list":"likes","cursor":"0.30./context-resolve/v1/x""#,
+            "signedOut",
+        ),
+        (15, r#""list":"playlists""#, "unsupported"),
+        (16, r#""list":"following""#, "unsupported"),
+    ] {
+        send(
+            &mut stdin,
+            &format!(r#"{{"type":"library","id":{id},{request}}}"#),
         );
         assert_eq!(
             recv(&mut stdout),

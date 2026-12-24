@@ -227,6 +227,17 @@ impl Outline {
     }
 }
 
+/// Liked songs from their details, in the order of `uris`. A song that did not come, or that cannot play in the
+/// listener's country, is left out.
+pub fn liked(uris: &[String], details: &Answers, access: &Access) -> Vec<Track> {
+    uris.iter()
+        .filter_map(|uri| {
+            let found: metadata::Track = details.get(uri).ok()?;
+            playable(&found, &access.country).then(|| track(uri, &found, None))?
+        })
+        .collect()
+}
+
 fn uri_of(kind: &str, gid: &[u8]) -> Option<String> {
     let id = SpotifyId::from_raw(gid).ok()?;
     Some(format!("spotify:{kind}:{}", id.to_base62()))

@@ -8,7 +8,8 @@ use banana_spotify::memory::Page;
 use banana_spotify::playback::{Events, Playback};
 use banana_spotify::protocol::{
     AccountAction, AccountNeed, AddonMessage, CAPABILITIES, ErrorCode, Features, FrameError,
-    FrameReader, HostMessage, MAX_TO_ADDON, PROTOCOL, decode_host, encode_frame, write_frame,
+    FrameReader, HostMessage, LibraryList, MAX_TO_ADDON, PROTOCOL, decode_host, encode_frame,
+    write_frame,
 };
 use banana_spotify::spotify::{
     AccountView, Lookups, SpotifyFailure, SpotifyRuntime, is_page_uri, parse_track_id,
@@ -127,6 +128,15 @@ fn serve(
             HostMessage::Artist { id, .. } | HostMessage::Collection { id, .. } => {
                 send(&error_reply(id, SpotifyFailure::unsupported()))?;
             }
+            HostMessage::Library {
+                id,
+                list: LibraryList::Likes,
+                cursor,
+            } => hand_over(Work::Likes { id, cursor })?,
+            // Playlists and followed artists are not read yet.
+            HostMessage::Library { id, .. } => {
+                send(&error_reply(id, SpotifyFailure::unsupported()))?;
+            }
             HostMessage::Play {
                 id,
                 track,
@@ -165,6 +175,11 @@ enum Work {
     Page {
         id: u32,
         uri: String,
+    },
+    /// A page of liked songs.
+    Likes {
+        id: u32,
+        cursor: Option<String>,
     },
     /// A play that [`Playback::want`] has noted, waiting for the session.
     Play {
@@ -230,6 +245,19 @@ fn work(
                     Ok(page_reply(id, lookups.page(&uri)?))
                 }),
             },
+            // Nobody to read the likes of: no sign-in is started for them.
+            Work::Likes { id, .. } if !runtime.account_status().0 => {
+                Some(error_reply(id, SpotifyFailure::signed_out()))
+            }
+            Work::Likes { id, cursor } => aside(id, runtime.lookups(), move |lookups| {
+                let (tracks, next, incomplete) = lookups.likes(cursor.as_deref())?;
+                Ok(AddonMessage::Library {
+                    id,
+                    tracks,
+                    next,
+                    incomplete,
+                })
+            }),
             // A play that Banana has stopped or replaced since it was asked for is not worth a connection.
             Work::Play { id } if !shared(playback).is_wanted(id) => None,
             Work::Play { id } => match runtime.connected_session() {
@@ -313,7 +341,7 @@ fn next_index(queue: &VecDeque<Work>) -> usize {
     let first_that_is_not_a_lookup = queue.iter().position(|job| {
         !matches!(
             job,
-            Work::Search { .. } | Work::Resolve { .. } | Work::Page { .. }
+            Work::Search { .. } | Work::Resolve { .. } | Work::Page { .. } | Work::Likes { .. }
         )
     });
     match first_that_is_not_a_lookup {
@@ -403,6 +431,7 @@ mod tests {
             | Work::Search { id, .. }
             | Work::Resolve { id, .. }
             | Work::Page { id, .. }
+            | Work::Likes { id, .. }
             | Work::Play { id } => *id,
         }
     }

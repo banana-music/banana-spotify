@@ -24,6 +24,7 @@ use tokio::task::JoinHandle;
 use url::Url;
 
 use crate::free_account;
+use crate::library;
 use crate::memory::{Memory, Page, Service};
 use crate::pages;
 use crate::protocol::{
@@ -100,6 +101,13 @@ impl SpotifyFailure {
     pub const fn failed() -> Self {
         Self {
             code: ErrorCode::Failed,
+            retry_after_ms: None,
+        }
+    }
+
+    pub const fn signed_out() -> Self {
+        Self {
+            code: ErrorCode::SignedOut,
             retry_after_ms: None,
         }
     }
@@ -562,6 +570,51 @@ impl<H: SpotifyHttp> SpotifyClient<H> {
         Ok(page)
     }
 
+    /// One page of the account's liked songs, the cursor of the page after it, and whether the list goes on past what the
+    /// add-on can reach. `cursor` is the `next` of the page before, or none for the first; `account` is
+    /// [`Memory::account`], so a cursor of another account is refused.
+    pub fn likes(
+        &self,
+        cursor: Option<&str>,
+        account: u64,
+        username: &str,
+        access: &Access,
+    ) -> Result<(Vec<Track>, Option<String>, bool), SpotifyFailure> {
+        let (path, skip) = match cursor {
+            None => (
+                library::first_path(username).ok_or_else(SpotifyFailure::failed)?,
+                0,
+            ),
+            Some(raw) => {
+                let cursor =
+                    library::Cursor::decode(raw).ok_or_else(SpotifyFailure::unsupported)?;
+                if cursor.account != account {
+                    return Err(SpotifyFailure::signed_out());
+                }
+                (cursor.path, cursor.skip)
+            }
+        };
+        let url = Url::parse(&access.base_url)
+            .and_then(|base| base.join(&path))
+            .map_err(|_| SpotifyFailure::failed())?;
+        let response = self.ask(Service::Metadata, &json_get(url.into()), access)?;
+        let listing = match response.status {
+            200 => library::parse(&response.body)?,
+            // An account that never liked a song may have no list at all.
+            404 => library::Listing::default(),
+            // The session may play but not read the account's library.
+            401 | 403 => return Err(SpotifyFailure::unsupported()),
+            _ => return Err(SpotifyFailure::failed()),
+        };
+        let (uris, next, unreachable) = library::cut(&listing, account, &path, skip);
+        let tracks = if uris.is_empty() {
+            Vec::new()
+        } else {
+            pages::liked(&uris, &self.metadata(&uris, access)?, access)
+        };
+        Ok((tracks, next, unreachable))
+    }
+
     fn metadata(&self, uris: &[String], access: &Access) -> Result<pages::Answers, SpotifyFailure> {
         let mut url = Url::parse(&access.base_url).map_err(|_| SpotifyFailure::failed())?;
         url.set_path("/extended-metadata/v0/extended-metadata");
@@ -890,6 +943,19 @@ impl Lookups {
             .memory
             .may_ask(Service::Metadata, Instant::now())?;
         self.client.page(uri, self.account, &self.access(true)?)
+    }
+
+    /// One page of the account's liked songs: see [`SpotifyClient::likes`].
+    pub fn likes(
+        &self,
+        cursor: Option<&str>,
+    ) -> Result<(Vec<Track>, Option<String>, bool), SpotifyFailure> {
+        self.client
+            .memory
+            .may_ask(Service::Metadata, Instant::now())?;
+        let access = self.access(true)?;
+        self.client
+            .likes(cursor, self.account, &self.session.username(), &access)
     }
 
     /// The tokens librespot keeps for the session, and with `metadata` also where its metadata service is.
