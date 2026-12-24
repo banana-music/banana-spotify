@@ -40,7 +40,7 @@ fn manifest_matches_host_rules_and_declared_capabilities() {
     assert_eq!(value["schema"], 1);
     assert_eq!(value["id"], "spotify-librespot");
     assert_eq!(value["name"], "Spotify (unofficial)");
-    assert_eq!(value["version"], "0.1.0");
+    assert_eq!(value["version"], "0.1.1");
     assert_eq!(value["kind"], "provider");
     assert_eq!(value["disclaimer"], DISCLAIMER);
     assert_eq!(
@@ -65,7 +65,7 @@ fn manifest_matches_host_rules_and_declared_capabilities() {
         provider["capabilities"],
         serde_json::json!(["search", "resolve", "browse", "account", "play"])
     );
-    assert!(CARGO.contains("version = \"0.1.0\""));
+    assert!(CARGO.contains("version = \"0.1.1\""));
     assert!(CARGO.contains("name = \"banana-spotify\""));
 }
 
