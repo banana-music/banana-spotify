@@ -19,7 +19,7 @@ use librespot_playback::{
 use tokio::runtime::Handle;
 
 use crate::free_account;
-use crate::protocol::{AddonMessage, ErrorCode, MAX_DURATION_MS, PlaybackState};
+use crate::protocol::{AddonMessage, ErrorCode, FailReason, MAX_DURATION_MS, PlaybackState};
 use crate::spotify::parse_track_id;
 
 /// How often the player reports where it is while a track plays.
@@ -169,6 +169,7 @@ impl PlayTracker {
             state: PlaybackState::Failed,
             position_ms: 0,
             duration_ms: None,
+            reason: None,
         })
     }
 
@@ -253,6 +254,14 @@ impl PlayTracker {
             self.retry = Some(id);
             return None;
         }
+        // Only a refused key counts, never a song that is unavailable for another reason or a timeout.
+        let reason = (unavailable
+            && !self.started
+            && self
+                .load
+                .as_ref()
+                .is_some_and(|load| load.refused != refused))
+        .then_some(FailReason::KeyRefused);
         if state == Playing {
             self.started = true;
         }
@@ -281,6 +290,7 @@ impl PlayTracker {
             state,
             position_ms: position_ms.min(MAX_DURATION_MS),
             duration_ms,
+            reason,
         })
     }
 }
@@ -574,6 +584,7 @@ mod tests {
             state,
             position_ms,
             duration_ms: None,
+            reason: None,
         })
     }
 
@@ -811,13 +822,19 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_key_fails_the_play_at_once() {
+    fn a_refused_key_fails_the_play_at_once_and_says_why() {
         let mut tracker = PlayTracker::default();
         tracker.loaded_from(6, uri(), 0, false, 3);
         tracker.event_with(&numbered(1), 3);
         assert_eq!(
             tracker.event_with(&unavailable(1), 4),
-            said(6, PlaybackState::Failed, 0)
+            Some(AddonMessage::Playback {
+                id: 6,
+                state: PlaybackState::Failed,
+                position_ms: 0,
+                duration_ms: None,
+                reason: Some(FailReason::KeyRefused),
+            })
         );
         assert_eq!(tracker.take_retry(), None);
     }
