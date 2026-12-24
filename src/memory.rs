@@ -5,7 +5,7 @@ use crate::library::Cursor;
 use crate::protocol::{Artist, Release, Track};
 use crate::spotify::SpotifyFailure;
 use std::collections::VecDeque;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 const MAX_PAGES: usize = 32;
@@ -48,7 +48,19 @@ struct Inner {
     refused_until: Option<Instant>,
     /// The places in lists that Banana holds a handle to, the newest at the end. Only the handle leaves the add-on.
     cursors: VecDeque<(String, Cursor)>,
+    /// The songs of the playlists read last, by path, the newest at the end, so the next pages of one need no new download.
+    playlists: VecDeque<(String, Arc<KeptPlaylist>)>,
 }
+
+/// A playlist's songs as one answer listed them, and whether it holds more than that.
+#[derive(Debug, PartialEq, Eq)]
+pub struct KeptPlaylist {
+    pub tracks: Vec<String>,
+    pub incomplete: bool,
+}
+
+/// The most playlists whose songs are kept at once.
+const MAX_KEPT_PLAYLISTS: usize = 4;
 
 #[derive(Default)]
 pub struct Memory(Mutex<Inner>);
@@ -93,6 +105,27 @@ impl Memory {
         inner.account += 1;
         inner.pages.clear();
         inner.cursors.clear();
+        inner.playlists.clear();
+    }
+
+    /// Keeps the songs of the playlist at `path`, read for `account`, in place of what was kept for it before.
+    pub fn keep_playlist(&self, account: u64, path: &str, playlist: Arc<KeptPlaylist>) {
+        let mut inner = self.lock();
+        if account != inner.account {
+            return;
+        }
+        inner.playlists.retain(|(kept, _)| kept != path);
+        if inner.playlists.len() == MAX_KEPT_PLAYLISTS {
+            inner.playlists.pop_front();
+        }
+        inner.playlists.push_back((path.to_owned(), playlist));
+    }
+
+    /// The songs kept for the playlist at `path`, if any.
+    pub fn kept_playlist(&self, path: &str) -> Option<Arc<KeptPlaylist>> {
+        let inner = self.lock();
+        let (_, playlist) = inner.playlists.iter().find(|(kept, _)| kept == path)?;
+        Some(Arc::clone(playlist))
     }
 
     /// Keeps `cursor` and gives the handle Banana sends back for the page after. None when it was made for an account that

@@ -25,7 +25,7 @@ use url::Url;
 
 use crate::free_account;
 use crate::library;
-use crate::memory::{Memory, Page, Service};
+use crate::memory::{KeptPlaylist, Memory, Page, Service};
 use crate::pages;
 use crate::playlists;
 use crate::protocol::{
@@ -720,7 +720,22 @@ impl<H: SpotifyHttp> SpotifyClient<H> {
             None => 0,
             Some(handle) => self.place(handle, account, |kept| kept == path)?.skip,
         };
-        let found = playlists::parse_playlist(&self.playlist_service(&path, access)?, uri)?;
+        // The first page reads the playlist; the pages after it take the songs kept from then, so a long playlist is
+        // downloaded once and not once a page. A playlist whose songs are no longer kept is read again.
+        let kept = cursor.and_then(|_| self.memory.kept_playlist(&path));
+        let found = match kept {
+            Some(found) => found,
+            None => {
+                let read = playlists::parse_playlist(&self.playlist_service(&path, access)?, uri)?;
+                let found = Arc::new(KeptPlaylist {
+                    tracks: read.tracks,
+                    incomplete: read.incomplete,
+                });
+                self.memory
+                    .keep_playlist(account, &path, Arc::clone(&found));
+                found
+            }
+        };
         let (page, sent) = playlists::cut(&found.tracks, skip);
         let mut incomplete = found.incomplete;
         let next = if sent < found.tracks.len() {
@@ -934,9 +949,28 @@ pub(crate) fn joined_credits<'a>(
     (!all.is_empty()).then_some((all, credits))
 }
 
+/// Characters that change how text around them is shown without showing themselves: direction overrides and isolates,
+/// zero-width spaces and joiners, the soft hyphen and the byte order mark. A name anyone can write (a playlist's) must not
+/// turn the text after it around in Banana, so they are left out.
+fn is_hidden_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{061C}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+    )
+}
+
 pub(crate) fn clean_text(raw: &str) -> Option<String> {
     let filtered: String = raw
         .chars()
+        .filter(|c| !is_hidden_format(*c))
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
     let collapsed = filtered.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -1543,9 +1577,9 @@ mod tests {
         let http = FakeHttp::default()
             .then(200, body.clone())
             .then(200, no_details())
-            .then(200, body.clone())
-            .then(200, no_details())
             .then(200, body)
+            .then(200, no_details())
+            // The second page takes the songs kept from the first: only their details are asked for.
             .then(200, no_details())
             .then(404, "");
         let client = SpotifyClient::new(http);
@@ -1576,9 +1610,10 @@ mod tests {
         let urls = client.http.urls();
         assert_eq!(
             urls.len(),
-            7,
-            "nothing is asked for a handle of another playlist"
+            6,
+            "nothing is asked for a handle of another playlist, and the playlist is read once for its pages"
         );
+        assert!(urls[4].contains("/extended-metadata/"), "{}", urls[4]);
         assert!(
             urls[0].ends_with("/playlist/v2/playlist/0000000000000000000001"),
             "{}",
@@ -1593,7 +1628,26 @@ mod tests {
                 .entity_request
                 .len()
         };
-        assert_eq!((details(1), details(3), details(5)), (50, 50, 10));
+        assert_eq!((details(1), details(3), details(4)), (50, 50, 10));
+        // A sign-out lets the kept songs go with the handles.
+        let path = "/playlist/v2/playlist/0000000000000000000001";
+        assert!(client.memory.kept_playlist(path).is_some());
+        client.memory.sign_out();
+        assert!(client.memory.kept_playlist(path).is_none());
+    }
+
+    #[test]
+    fn a_name_cannot_turn_the_text_around_it() {
+        assert_eq!(
+            clean_text("Mix\u{202E}gnalb\u{202C} 2024").as_deref(),
+            Some("Mixgnalb 2024")
+        );
+        assert_eq!(
+            clean_text("\u{2067}Road\u{2069}\u{200B}\u{FEFF} trip\u{00AD}s").as_deref(),
+            Some("Road trips")
+        );
+        assert_eq!(clean_text("\u{200B}\u{202E}"), None, "nothing left to show");
+        assert_eq!(clean_text("Café: été").as_deref(), Some("Café: été"));
     }
 
     #[test]
