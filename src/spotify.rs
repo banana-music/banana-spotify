@@ -27,8 +27,9 @@ use crate::free_account;
 use crate::library;
 use crate::memory::{Memory, Page, Service};
 use crate::pages;
+use crate::playlists;
 use crate::protocol::{
-    Credit, ErrorCode, MAX_CREDITS, MAX_QUERY_BYTES, MAX_TRACKS, MAX_URL_BYTES, Track,
+    Credit, ErrorCode, MAX_CREDITS, MAX_QUERY_BYTES, MAX_TRACKS, MAX_URL_BYTES, Release, Track,
     is_sign_in_url, is_user_code,
 };
 use crate::search;
@@ -623,6 +624,127 @@ impl<H: SpotifyHttp> SpotifyClient<H> {
         Ok((tracks, next, unreachable))
     }
 
+    /// The place a handle names, when it is one of this sign-in's and `fits` its path. A handle that does not is answered
+    /// `notFound`, as for liked songs, and Banana starts the list again.
+    fn place(
+        &self,
+        handle: &str,
+        account: u64,
+        fits: impl Fn(&str) -> bool,
+    ) -> Result<library::Cursor, SpotifyFailure> {
+        library::is_handle(handle)
+            .then(|| self.memory.cursor(handle))
+            .flatten()
+            .filter(|place| place.account == account && fits(&place.path))
+            .ok_or_else(SpotifyFailure::not_found)
+    }
+
+    /// One `GET` on the playlist service. 404 is `notFound`; 401 and 403 mean the session may play but not read the
+    /// account's library.
+    fn playlist_service(&self, path: &str, access: &Access) -> Result<Vec<u8>, SpotifyFailure> {
+        let url = Url::parse(&access.base_url)
+            .and_then(|base| base.join(path))
+            .map_err(|_| SpotifyFailure::failed())?;
+        let response = self.ask(Service::Metadata, &json_get(url.into()), access)?;
+        match response.status {
+            200 => Ok(response.body),
+            404 => Err(SpotifyFailure::not_found()),
+            401 | 403 => Err(SpotifyFailure::unsupported()),
+            _ => Err(SpotifyFailure::failed()),
+        }
+    }
+
+    /// One page of the account's playlists, own and followed, in the account's order, and the handle of the page after.
+    pub fn playlists(
+        &self,
+        cursor: Option<&str>,
+        account: u64,
+        username: &str,
+        access: &Access,
+    ) -> Result<(Vec<Release>, Option<String>, bool), SpotifyFailure> {
+        let path = match cursor {
+            None => playlists::rootlist_path(username, 0).ok_or_else(SpotifyFailure::failed)?,
+            Some(handle) => {
+                self.place(handle, account, |path| {
+                    playlists::rootlist_from(path)
+                        .and_then(|from| playlists::rootlist_path(username, from))
+                        .as_deref()
+                        == Some(path)
+                })?
+                .path
+            }
+        };
+        let from = playlists::rootlist_from(&path).ok_or_else(SpotifyFailure::failed)?;
+        let list = playlists::parse_rootlist(&self.playlist_service(&path, access)?, from)?;
+        let mut incomplete = list.incomplete;
+        let next = match list.next {
+            Some(from) => {
+                let path =
+                    playlists::rootlist_path(username, from).ok_or_else(SpotifyFailure::failed)?;
+                let handle = self.memory.hand_out(library::Cursor {
+                    account,
+                    skip: 0,
+                    path,
+                });
+                incomplete |= handle.is_none();
+                handle
+            }
+            None => None,
+        };
+        Ok((list.playlists, next, incomplete))
+    }
+
+    /// A playlist's page: what it is and its first songs. The rest come a page at a time ([`Self::playlist_tracks`]).
+    pub fn playlist(
+        &self,
+        uri: &str,
+        access: &Access,
+    ) -> Result<(Release, Vec<Track>), SpotifyFailure> {
+        let path = playlists::playlist_path(uri).ok_or_else(SpotifyFailure::unsupported)?;
+        let found = playlists::parse_playlist(&self.playlist_service(&path, access)?, uri)?;
+        let (first, _) = playlists::cut(&found.tracks, 0);
+        Ok((found.release, self.songs(&first, access)?))
+    }
+
+    /// One page of a playlist's songs, the handle of the page after, and whether the playlist holds more than Spotify
+    /// listed.
+    pub fn playlist_tracks(
+        &self,
+        uri: &str,
+        cursor: Option<&str>,
+        account: u64,
+        access: &Access,
+    ) -> Result<(Vec<Track>, Option<String>, bool), SpotifyFailure> {
+        let path = playlists::playlist_path(uri).ok_or_else(SpotifyFailure::unsupported)?;
+        let skip = match cursor {
+            None => 0,
+            Some(handle) => self.place(handle, account, |kept| kept == path)?.skip,
+        };
+        let found = playlists::parse_playlist(&self.playlist_service(&path, access)?, uri)?;
+        let (page, sent) = playlists::cut(&found.tracks, skip);
+        let mut incomplete = found.incomplete;
+        let next = if sent < found.tracks.len() {
+            let handle = self.memory.hand_out(library::Cursor {
+                account,
+                skip: sent,
+                path,
+            });
+            incomplete |= handle.is_none();
+            handle
+        } else {
+            None
+        };
+        Ok((self.songs(&page, access)?, next, incomplete))
+    }
+
+    /// The songs of `uris` that can play, in order. One request, or none for none.
+    fn songs(&self, uris: &[String], access: &Access) -> Result<Vec<Track>, SpotifyFailure> {
+        if uris.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(pages::liked(uris, &self.metadata(uris, access)?, access))
+    }
+
     fn metadata(&self, uris: &[String], access: &Access) -> Result<pages::Answers, SpotifyFailure> {
         let mut url = Url::parse(&access.base_url).map_err(|_| SpotifyFailure::failed())?;
         url.set_path("/extended-metadata/v0/extended-metadata");
@@ -861,11 +983,8 @@ fn sanitize_artwork_url(raw: &str) -> Option<String> {
     {
         return None;
     }
-    let host = parsed.host_str()?.to_ascii_lowercase();
-    if host != "i.scdn.co" && host != "mosaic.scdn.co" {
-        return None;
-    }
-    Some(parsed.to_string())
+    // Banana downloads Spotify pictures of one form only, so nothing else is sent. A playlist's mosaic is on another server.
+    crate::playlists::scdn_image(parsed.as_str())
 }
 
 /// The account as one `account` answer describes it.
@@ -964,6 +1083,41 @@ impl Lookups {
         let access = self.access(true)?;
         self.client
             .likes(cursor, self.account, &self.session.username(), &access)
+    }
+
+    /// One page of the account's playlists: see [`SpotifyClient::playlists`].
+    pub fn playlists(
+        &self,
+        cursor: Option<&str>,
+    ) -> Result<(Vec<Release>, Option<String>, bool), SpotifyFailure> {
+        self.client
+            .memory
+            .may_ask(Service::Metadata, Instant::now())?;
+        let access = self.access(true)?;
+        self.client
+            .playlists(cursor, self.account, &self.session.username(), &access)
+    }
+
+    /// A playlist's page: see [`SpotifyClient::playlist`].
+    pub fn playlist(&self, uri: &str) -> Result<(Release, Vec<Track>), SpotifyFailure> {
+        self.client
+            .memory
+            .may_ask(Service::Metadata, Instant::now())?;
+        self.client.playlist(uri, &self.access(true)?)
+    }
+
+    /// One page of a playlist's songs: see [`SpotifyClient::playlist_tracks`].
+    pub fn playlist_tracks(
+        &self,
+        uri: &str,
+        cursor: Option<&str>,
+    ) -> Result<(Vec<Track>, Option<String>, bool), SpotifyFailure> {
+        self.client
+            .memory
+            .may_ask(Service::Metadata, Instant::now())?;
+        let access = self.access(true)?;
+        self.client
+            .playlist_tracks(uri, cursor, self.account, &access)
     }
 
     /// The tokens librespot keeps for the session, and with `metadata` also where its metadata service is.
@@ -1293,6 +1447,174 @@ mod tests {
         }
     }
 
+    fn no_details() -> Vec<u8> {
+        use librespot_protocol::extended_metadata::BatchedExtensionResponse;
+        use protobuf::Message;
+        BatchedExtensionResponse::default()
+            .write_to_bytes()
+            .unwrap()
+    }
+
+    #[test]
+    fn the_playlists_come_a_page_at_a_time_and_a_handle_only_goes_on_with_its_own_list() {
+        use crate::playlists::tests::{answer, meta, playlist};
+        let uris: Vec<String> = (1..=30).map(playlist).collect();
+        let metas = || {
+            (1..=30)
+                .map(|n| meta(&format!("P{n}"), "nate", n, &[]))
+                .collect()
+        };
+        let http = FakeHttp::default()
+            .then(200, answer(&uris, metas(), 45))
+            .then(
+                200,
+                answer(
+                    &uris[..15],
+                    (1..=15)
+                        .map(|n| meta(&format!("Q{n}"), "nate", 1, &[]))
+                        .collect(),
+                    45,
+                ),
+            )
+            .then(403, "");
+        let client = SpotifyClient::new(http);
+        let account = client.memory.account();
+        let (first, next, incomplete) = client.playlists(None, account, "nate", &access()).unwrap();
+        assert_eq!(first.len(), 30);
+        assert!(!incomplete);
+        let handle = next.expect("45 playlists make two pages");
+        assert!(!handle.contains("nate") && !handle.contains("rootlist"));
+        let (second, next, _) = client
+            .playlists(Some(&handle), account, "nate", &access())
+            .unwrap();
+        assert_eq!(second.len(), 15);
+        assert_eq!(next, None);
+        let urls = client.http.urls();
+        assert!(urls[0].ends_with("/playlist/v2/user/nate/rootlist?decorate=revision,attributes,length,owner,capabilities,status_code&from=0&length=30"), "{}", urls[0]);
+        assert!(urls[1].ends_with("&from=30&length=30"), "{}", urls[1]);
+        // A session that may play but not read the library says so.
+        let refused = client
+            .playlists(None, account, "nate", &access())
+            .unwrap_err();
+        assert_eq!(refused.code, ErrorCode::Unsupported);
+        // A handle of another account's list, or of a playlist's songs, names nothing here, and nothing is asked.
+        let other = client
+            .memory
+            .hand_out(library::Cursor {
+                account,
+                skip: 0,
+                path: crate::playlists::rootlist_path("someone", 30).unwrap(),
+            })
+            .unwrap();
+        let songs = client
+            .memory
+            .hand_out(library::Cursor {
+                account,
+                skip: 50,
+                path: "/playlist/v2/playlist/0000000000000000000001".into(),
+            })
+            .unwrap();
+        for wrong in [other, songs] {
+            let failed = client
+                .playlists(Some(&wrong), account, "nate", &access())
+                .unwrap_err();
+            assert_eq!(failed.code, ErrorCode::NotFound);
+        }
+        assert_eq!(client.http.urls().len(), 3);
+    }
+
+    #[test]
+    fn a_playlist_comes_with_its_first_fifty_songs_and_the_rest_by_handle() {
+        use crate::playlists::tests::{answer, playlist};
+        use librespot_protocol::playlist4_external::{ListAttributes, SelectedListContent};
+        use protobuf::Message;
+        let songs: Vec<String> = (1..=60)
+            .map(|n| format!("spotify:track:{n:0>22}"))
+            .collect();
+        let body = {
+            let mut list =
+                SelectedListContent::parse_from_bytes(&answer(&songs, Vec::new(), 60)).unwrap();
+            let mut attributes = ListAttributes::new();
+            attributes.set_name("Drive".into());
+            list.attributes = Some(attributes).into();
+            list.set_owner_username("nate".into());
+            list.write_to_bytes().unwrap()
+        };
+        let http = FakeHttp::default()
+            .then(200, body.clone())
+            .then(200, no_details())
+            .then(200, body.clone())
+            .then(200, no_details())
+            .then(200, body)
+            .then(200, no_details())
+            .then(404, "");
+        let client = SpotifyClient::new(http);
+        let account = client.memory.account();
+        let uri = playlist(1);
+        let (release, _) = client.playlist(&uri, &access()).unwrap();
+        assert_eq!(
+            (release.title.as_str(), release.track_count),
+            ("Drive", Some(60))
+        );
+        assert_eq!(release.kind, crate::protocol::ReleaseKind::Playlist);
+        let (_, next, incomplete) = client
+            .playlist_tracks(&uri, None, account, &access())
+            .unwrap();
+        assert!(!incomplete);
+        let handle = next.expect("60 songs make two pages");
+        // The handle is for this playlist only.
+        let elsewhere = client
+            .playlist_tracks(&playlist(2), Some(&handle), account, &access())
+            .unwrap_err();
+        assert_eq!(elsewhere.code, ErrorCode::NotFound);
+        let (_, next, _) = client
+            .playlist_tracks(&uri, Some(&handle), account, &access())
+            .unwrap();
+        assert_eq!(next, None, "the last ten");
+        let gone = client.playlist(&playlist(3), &access()).unwrap_err();
+        assert_eq!(gone.code, ErrorCode::NotFound);
+        let urls = client.http.urls();
+        assert_eq!(
+            urls.len(),
+            7,
+            "nothing is asked for a handle of another playlist"
+        );
+        assert!(
+            urls[0].ends_with("/playlist/v2/playlist/0000000000000000000001"),
+            "{}",
+            urls[0]
+        );
+        // The songs' details are asked for fifty at a time.
+        let asked = client.http.asked.borrow();
+        let details = |i: usize| {
+            use librespot_protocol::extended_metadata::BatchedEntityRequest;
+            BatchedEntityRequest::parse_from_bytes(asked[i].0.body.as_ref().unwrap())
+                .unwrap()
+                .entity_request
+                .len()
+        };
+        assert_eq!((details(1), details(3), details(5)), (50, 50, 10));
+    }
+
+    #[test]
+    fn only_the_one_form_of_a_spotify_picture_is_passed_on() {
+        let images = |url: &str| {
+            vec![ApiImage {
+                url: Some(url.into()),
+                width: Some(300),
+            }]
+        };
+        let good = "https://i.scdn.co/image/ab67616d00001e02000000000000000000000001";
+        assert_eq!(pick_artwork_url(&images(good)).as_deref(), Some(good));
+        for bad in [
+            "https://mosaic.scdn.co/640/ab67616d0000b273000000000000000000000002",
+            "https://i.scdn.co/image/ab67616d00001e02small",
+            "https://i.scdn.co:443/image/ab67616d00001e02000000000000000000000001x",
+        ] {
+            assert_eq!(pick_artwork_url(&images(bad)), None, "{bad}");
+        }
+    }
+
     #[test]
     fn a_page_of_likes_that_failed_can_be_asked_for_again_with_the_same_handle() {
         use librespot_protocol::extended_metadata::BatchedExtensionResponse;
@@ -1425,8 +1747,8 @@ mod tests {
                             "name": "Whenever You Need Somebody",
                             "images": [
                                 {"url": "https://evil.example/art.jpg", "width": 300},
-                                {"url": "https://i.scdn.co/image/ab67616d00001e02small", "width": 300},
-                                {"url": "https://i.scdn.co/image/ab67616d0000b273large", "width": 640}
+                                {"url": "https://i.scdn.co/image/ab67616d00001e02000000000000000000000001", "width": 300},
+                                {"url": "https://i.scdn.co/image/ab67616d0000b273000000000000000000000002", "width": 640}
                             ]
                         },
                         "duration_ms": 213573,
@@ -1469,7 +1791,9 @@ mod tests {
                 album: Some("Whenever You Need Somebody".into()),
                 duration_ms: Some(213_573),
                 permalink: Some("https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT".into()),
-                artwork_url: Some("https://i.scdn.co/image/ab67616d00001e02small".into()),
+                artwork_url: Some(
+                    "https://i.scdn.co/image/ab67616d00001e02000000000000000000000001".into()
+                ),
                 artists: vec![Credit {
                     id: "spotify:artist:0gxyHStUsqpMadRV0Di1Qt".into(),
                     name: "Rick Astley".into(),
