@@ -19,7 +19,7 @@ use librespot_playback::{
 use tokio::runtime::Handle;
 
 use crate::free_account;
-use crate::protocol::{AddonMessage, ErrorCode, MAX_DURATION_MS, PlaybackState};
+use crate::protocol::{AddonMessage, ErrorCode, FailReason, MAX_DURATION_MS, PlaybackState};
 use crate::spotify::parse_track_id;
 
 /// How often the player reports where it is while a track plays.
@@ -118,9 +118,10 @@ impl PlayTracker {
         self.retry.take()
     }
 
-    /// Notes another load of play `id` and returns what to load, unless Banana has stopped or replaced the play since.
+    /// Notes another load of play `id` and returns what to load, unless Banana has stopped or replaced the play since,
+    /// or it has started playing in the meantime (a seek during the pause before the retry loads it too).
     fn reload(&mut self, id: u32) -> Option<(SpotifyUri, u32, bool)> {
-        if self.current != Some(id) || self.broken {
+        if self.current != Some(id) || self.broken || self.started {
             return None;
         }
         let load = self.load.as_ref()?;
@@ -169,6 +170,7 @@ impl PlayTracker {
             state: PlaybackState::Failed,
             position_ms: 0,
             duration_ms: None,
+            reason: None,
         })
     }
 
@@ -253,6 +255,14 @@ impl PlayTracker {
             self.retry = Some(id);
             return None;
         }
+        // Only a refused key counts, never a song that is unavailable for another reason or a timeout.
+        let reason = (unavailable
+            && !self.started
+            && self
+                .load
+                .as_ref()
+                .is_some_and(|load| load.refused != refused))
+        .then_some(FailReason::KeyRefused);
         if state == Playing {
             self.started = true;
         }
@@ -281,6 +291,7 @@ impl PlayTracker {
             state,
             position_ms: position_ms.min(MAX_DURATION_MS),
             duration_ms,
+            reason,
         })
     }
 }
@@ -574,6 +585,7 @@ mod tests {
             state,
             position_ms,
             duration_ms: None,
+            reason: None,
         })
     }
 
@@ -811,13 +823,19 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_key_fails_the_play_at_once() {
+    fn a_refused_key_fails_the_play_at_once_and_says_why() {
         let mut tracker = PlayTracker::default();
         tracker.loaded_from(6, uri(), 0, false, 3);
         tracker.event_with(&numbered(1), 3);
         assert_eq!(
             tracker.event_with(&unavailable(1), 4),
-            said(6, PlaybackState::Failed, 0)
+            Some(AddonMessage::Playback {
+                id: 6,
+                state: PlaybackState::Failed,
+                position_ms: 0,
+                duration_ms: None,
+                reason: Some(FailReason::KeyRefused),
+            })
         );
         assert_eq!(tracker.take_retry(), None);
     }
@@ -837,6 +855,22 @@ mod tests {
         tracker.set_paused(7, true);
         tracker.set_position(7, 5_000);
         assert_eq!(tracker.reload(8), Some((uri(), 0, false)));
+    }
+
+    #[test]
+    fn a_play_that_started_before_its_retry_is_not_loaded_again() {
+        let mut tracker = PlayTracker::default();
+        tracker.loaded_from(10, uri(), 0, false, 0);
+        tracker.event_with(&numbered(1), 0);
+        assert_eq!(tracker.event_with(&unavailable(1), 0), None);
+        assert_eq!(tracker.take_retry(), Some(10));
+        // A seek during the pause before the retry loaded it under the same number, and it plays.
+        tracker.event_with(&numbered(1), 0);
+        assert_eq!(
+            tracker.event_with(&playing(1, 4_000), 0),
+            said(10, PlaybackState::Playing, 4_000)
+        );
+        assert_eq!(tracker.reload(10), None);
     }
 
     #[test]

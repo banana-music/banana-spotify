@@ -30,6 +30,8 @@ pub struct Features {
     pub artists: bool,
     pub release_date: bool,
     pub appears_on: bool,
+    /// `reason` on a failed play.
+    pub playback_reason: bool,
 }
 
 impl Features {
@@ -43,6 +45,7 @@ impl Features {
             artists: has("artists"),
             release_date: has("releaseDate"),
             appears_on: has("appearsOn"),
+            playback_reason: has("playbackReason"),
         }
     }
 }
@@ -141,6 +144,14 @@ pub enum PlaybackState {
     Paused,
     Ended,
     Failed,
+}
+
+/// Why a play failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FailReason {
+    /// Spotify refused the song's key. Banana can then play the account's songs another way.
+    KeyRefused,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -279,6 +290,9 @@ pub enum AddonMessage {
         position_ms: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         duration_ms: Option<u32>,
+        /// Why a play failed, when the add-on knows. Needs `playback_reason` in [`Features`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<FailReason>,
     },
     Error {
         id: u32,
@@ -314,6 +328,11 @@ fn tracks_fit(tracks: &[Track]) -> bool {
 impl AddonMessage {
     /// The same message without the optional fields this Banana does not read.
     pub fn for_features(mut self, features: Features) -> Self {
+        if let Self::Playback { reason, .. } = &mut self
+            && !features.playback_reason
+        {
+            *reason = None;
+        }
         if let Self::Artist { collections, .. } = &mut self
             && !features.appears_on
         {
@@ -598,10 +617,34 @@ mod tests {
             state: PlaybackState::Playing,
             position_ms: 10,
             duration_ms: None,
+            reason: None,
         };
         assert_eq!(
             encode_frame(&playing).unwrap(),
             framed(r#"{"type":"playback","id":9,"state":"playing","positionMs":10}"#)
+        );
+        // The reason goes only to a Banana that reads it: an older one refuses the whole message.
+        let refused = AddonMessage::Playback {
+            id: 9,
+            state: PlaybackState::Failed,
+            position_ms: 0,
+            duration_ms: None,
+            reason: Some(FailReason::KeyRefused),
+        };
+        assert_eq!(
+            encode_frame(
+                &refused
+                    .clone()
+                    .for_features(Features::parse("playbackReason"))
+            )
+            .unwrap(),
+            framed(
+                r#"{"type":"playback","id":9,"state":"failed","positionMs":0,"reason":"keyRefused"}"#
+            )
+        );
+        assert_eq!(
+            encode_frame(&refused.for_features(Features::parse("artists releaseDate"))).unwrap(),
+            framed(r#"{"type":"playback","id":9,"state":"failed","positionMs":0}"#)
         );
         let waiting = AddonMessage::Account {
             id: 2,
