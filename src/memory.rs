@@ -1,6 +1,7 @@
 //! What the add-on remembers while it runs, and nowhere else: the pages it loaded a moment ago, and how long Spotify asked
 //! it to be quiet.
 
+use crate::library::Cursor;
 use crate::protocol::{Artist, Release, Track};
 use crate::spotify::SpotifyFailure;
 use std::collections::VecDeque;
@@ -8,6 +9,8 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 const MAX_PAGES: usize = 32;
+/// The most cursors handed out and still known. Banana asks for one list page at a time.
+const MAX_CURSORS: usize = 64;
 const PAGE_LIFE: Duration = Duration::from_secs(10 * 60);
 /// How long to be quiet after a 429 that names no time.
 const DEFAULT_QUIET: Duration = Duration::from_secs(30);
@@ -43,6 +46,8 @@ struct Inner {
     pages: VecDeque<(String, Instant, Page)>,
     quiet_until: [Option<Instant>; 3],
     refused_until: Option<Instant>,
+    /// The places in lists that Banana holds a handle to, the newest at the end. Only the handle leaves the add-on.
+    cursors: VecDeque<(String, Cursor)>,
 }
 
 #[derive(Default)]
@@ -82,11 +87,37 @@ impl Memory {
         inner.pages.push_back((uri.to_owned(), now, page.clone()));
     }
 
-    /// The user signed out: every page goes. Spotify's limits stay.
+    /// The user signed out: every page goes, and so does every cursor handed out. Spotify's limits stay.
     pub fn sign_out(&self) {
         let mut inner = self.lock();
         inner.account += 1;
         inner.pages.clear();
+        inner.cursors.clear();
+    }
+
+    /// Keeps `cursor` and gives the handle Banana sends back for the page after. None when it was made for an account that
+    /// has signed out since, or when no random handle can be made.
+    pub fn hand_out(&self, cursor: Cursor) -> Option<String> {
+        let mut bytes = [0u8; 16];
+        getrandom::fill(&mut bytes).ok()?;
+        let handle: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        let mut inner = self.lock();
+        if cursor.account != inner.account {
+            return None;
+        }
+        if inner.cursors.len() == MAX_CURSORS {
+            inner.cursors.pop_front();
+        }
+        inner.cursors.push_back((handle.clone(), cursor));
+        Some(handle)
+    }
+
+    /// The place `handle` stands for. It works as often as Banana asks, so a page that failed can be asked for again. A
+    /// handle that was changed, made up, pushed out by newer ones or handed out before a sign-out names nothing.
+    pub fn cursor(&self, handle: &str) -> Option<Cursor> {
+        let inner = self.lock();
+        let (_, cursor) = inner.cursors.iter().find(|(kept, _)| kept == handle)?;
+        (cursor.account == inner.account).then(|| cursor.clone())
     }
 
     /// Fails while `service` still wants to be left alone.

@@ -104,6 +104,7 @@ checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
 name = "banana-spotify"
 version = "0.1.1"
 dependencies = [
+ "getrandom 0.3.4",
  "librespot-core",
  "librespot-oauth",
  "librespot-playback",

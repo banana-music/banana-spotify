@@ -24,6 +24,7 @@ use tokio::task::JoinHandle;
 use url::Url;
 
 use crate::free_account;
+use crate::library;
 use crate::memory::{Memory, Page, Service};
 use crate::pages;
 use crate::protocol::{
@@ -100,6 +101,13 @@ impl SpotifyFailure {
     pub const fn failed() -> Self {
         Self {
             code: ErrorCode::Failed,
+            retry_after_ms: None,
+        }
+    }
+
+    pub const fn signed_out() -> Self {
+        Self {
+            code: ErrorCode::SignedOut,
             retry_after_ms: None,
         }
     }
@@ -562,6 +570,59 @@ impl<H: SpotifyHttp> SpotifyClient<H> {
         Ok(page)
     }
 
+    /// One page of the account's liked songs, the handle of the page after it, and whether the list goes on past what the
+    /// add-on can reach. `cursor` is the `next` of the page before, or none for the first; `account` is
+    /// [`Memory::account`]. A handle works again after a failure, and none from before a sign-out does.
+    pub fn likes(
+        &self,
+        cursor: Option<&str>,
+        account: u64,
+        username: &str,
+        access: &Access,
+    ) -> Result<(Vec<Track>, Option<String>, bool), SpotifyFailure> {
+        let (path, skip) = match cursor {
+            None => (
+                library::first_path(username).ok_or_else(SpotifyFailure::failed)?,
+                0,
+            ),
+            // A handle that names nothing was made up, pushed out by newer ones or made before a sign-out. That is not a
+            // sign-out now: the answer is `notFound`, and Banana starts the list again.
+            Some(handle) => {
+                let place = library::is_handle(handle)
+                    .then(|| self.memory.cursor(handle))
+                    .flatten()
+                    .filter(|place| place.account == account)
+                    .ok_or_else(SpotifyFailure::not_found)?;
+                (place.path, place.skip)
+            }
+        };
+        let url = Url::parse(&access.base_url)
+            .and_then(|base| base.join(&path))
+            .map_err(|_| SpotifyFailure::failed())?;
+        let response = self.ask(Service::Metadata, &json_get(url.into()), access)?;
+        let listing = match response.status {
+            200 => library::parse(&response.body)?,
+            // An account that never liked a song may have no list at all.
+            404 => library::Listing::default(),
+            // The session may play but not read the account's library.
+            401 | 403 => return Err(SpotifyFailure::unsupported()),
+            _ => return Err(SpotifyFailure::failed()),
+        };
+        let (uris, next, unreachable) = library::cut(&listing, account, &path, skip);
+        // The place stays here; Banana gets a handle for it. Without one the list cannot go on, and says so.
+        let (next, unreachable) = match next.map(|place| self.memory.hand_out(place)) {
+            Some(Some(handle)) => (Some(handle), unreachable),
+            Some(None) => (None, true),
+            None => (None, unreachable),
+        };
+        let tracks = if uris.is_empty() {
+            Vec::new()
+        } else {
+            pages::liked(&uris, &self.metadata(&uris, access)?, access)
+        };
+        Ok((tracks, next, unreachable))
+    }
+
     fn metadata(&self, uris: &[String], access: &Access) -> Result<pages::Answers, SpotifyFailure> {
         let mut url = Url::parse(&access.base_url).map_err(|_| SpotifyFailure::failed())?;
         url.set_path("/extended-metadata/v0/extended-metadata");
@@ -892,6 +953,19 @@ impl Lookups {
         self.client.page(uri, self.account, &self.access(true)?)
     }
 
+    /// One page of the account's liked songs: see [`SpotifyClient::likes`].
+    pub fn likes(
+        &self,
+        cursor: Option<&str>,
+    ) -> Result<(Vec<Track>, Option<String>, bool), SpotifyFailure> {
+        self.client
+            .memory
+            .may_ask(Service::Metadata, Instant::now())?;
+        let access = self.access(true)?;
+        self.client
+            .likes(cursor, self.account, &self.session.username(), &access)
+    }
+
     /// The tokens librespot keeps for the session, and with `metadata` also where its metadata service is.
     fn access(&self, metadata: bool) -> Result<Access, SpotifyFailure> {
         let ask = async {
@@ -1217,6 +1291,60 @@ mod tests {
             base_url: "https://gew1-spclient.spotify.com:443".into(),
             country: "PL".into(),
         }
+    }
+
+    #[test]
+    fn a_page_of_likes_that_failed_can_be_asked_for_again_with_the_same_handle() {
+        use librespot_protocol::extended_metadata::BatchedExtensionResponse;
+        use protobuf::Message;
+        let songs: Vec<String> = (1..=31)
+            .map(|n| format!(r#"{{"uri":"spotify:track:{n:0>22}"}}"#))
+            .collect();
+        let context = format!(r#"{{"pages":[{{"tracks":[{}]}}]}}"#, songs.join(","));
+        let nothing = BatchedExtensionResponse::default()
+            .write_to_bytes()
+            .unwrap();
+        let http = FakeHttp::default()
+            .then(200, context.clone())
+            .then(200, nothing.clone())
+            // Page 2: the list fails, then its details fail, then Spotify asks to wait, then it comes, twice.
+            .with(Err(SpotifyFailure::offline()))
+            .then(200, context.clone())
+            .then(500, "")
+            .limited(Some("1"))
+            .then(200, context.clone())
+            .then(200, nothing.clone())
+            .then(200, context)
+            .then(200, nothing);
+        let client = SpotifyClient::new(http);
+        let account = client.memory.account();
+        let (_, next, _) = client.likes(None, account, "nate", &access()).unwrap();
+        let handle = next.expect("31 songs make two pages");
+        assert!(!handle.contains("nate"));
+        let code = |result: Result<_, SpotifyFailure>| result.map(|_| ()).unwrap_err().code;
+        let page2 = || client.likes(Some(&handle), account, "nate", &access());
+        assert_eq!(code(page2()), ErrorCode::Offline);
+        assert_eq!(code(page2()), ErrorCode::Failed, "the details failed");
+        assert_eq!(code(page2()), ErrorCode::RateLimited);
+        // Spotify said to wait a second; the handle is still good afterwards.
+        client
+            .memory
+            .limited(Service::Metadata, Some(0), Instant::now());
+        thread::sleep(Duration::from_millis(5));
+        let first = page2().unwrap();
+        let second = page2().unwrap();
+        assert_eq!(first, second, "the same songs each time");
+        assert_eq!(first.1, None);
+        // A handle that names nothing is not a sign-out.
+        let made_up = client.likes(Some(&"0".repeat(32)), account, "nate", &access());
+        assert_eq!(code(made_up), ErrorCode::NotFound);
+        client.memory.sign_out();
+        assert_eq!(code(page2()), ErrorCode::NotFound, "nor after a sign-out");
+        assert_eq!(
+            client.http.urls().len(),
+            10,
+            "nothing is asked for a handle that names nothing"
+        );
     }
 
     const PATHFINDER_SONG: &str = r#"{"data":{"searchV2":{"tracksV2":{"items":[{"item":{"data":{
