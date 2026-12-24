@@ -118,9 +118,10 @@ impl PlayTracker {
         self.retry.take()
     }
 
-    /// Notes another load of play `id` and returns what to load, unless Banana has stopped or replaced the play since.
+    /// Notes another load of play `id` and returns what to load, unless Banana has stopped or replaced the play since,
+    /// or it has started playing in the meantime (a seek during the pause before the retry loads it too).
     fn reload(&mut self, id: u32) -> Option<(SpotifyUri, u32, bool)> {
-        if self.current != Some(id) || self.broken {
+        if self.current != Some(id) || self.broken || self.started {
             return None;
         }
         let load = self.load.as_ref()?;
@@ -854,6 +855,22 @@ mod tests {
         tracker.set_paused(7, true);
         tracker.set_position(7, 5_000);
         assert_eq!(tracker.reload(8), Some((uri(), 0, false)));
+    }
+
+    #[test]
+    fn a_play_that_started_before_its_retry_is_not_loaded_again() {
+        let mut tracker = PlayTracker::default();
+        tracker.loaded_from(10, uri(), 0, false, 0);
+        tracker.event_with(&numbered(1), 0);
+        assert_eq!(tracker.event_with(&unavailable(1), 0), None);
+        assert_eq!(tracker.take_retry(), Some(10));
+        // A seek during the pause before the retry loaded it under the same number, and it plays.
+        tracker.event_with(&numbered(1), 0);
+        assert_eq!(
+            tracker.event_with(&playing(1, 4_000), 0),
+            said(10, PlaybackState::Playing, 4_000)
+        );
+        assert_eq!(tracker.reload(10), None);
     }
 
     #[test]
