@@ -588,7 +588,7 @@ impl<H: SpotifyHttp> SpotifyClient<H> {
             // A handle that names nothing was made up, used already, or belongs to a sign-in that has ended.
             Some(handle) => {
                 let place = library::is_handle(handle)
-                    .then(|| self.memory.take_cursor(handle))
+                    .then(|| self.memory.cursor(handle))
                     .flatten()
                     .filter(|place| place.account == account)
                     .ok_or_else(SpotifyFailure::signed_out)?;
@@ -619,6 +619,10 @@ impl<H: SpotifyHttp> SpotifyClient<H> {
         } else {
             pages::liked(&uris, &self.metadata(&uris, access)?, access)
         };
+        // Only now is the page there: after a failure above, Try again sends the same handle and it still works.
+        if let Some(handle) = cursor {
+            self.memory.used_cursor(handle);
+        }
         Ok((tracks, next, unreachable))
     }
 
@@ -1290,6 +1294,42 @@ mod tests {
             base_url: "https://gew1-spclient.spotify.com:443".into(),
             country: "PL".into(),
         }
+    }
+
+    #[test]
+    fn a_page_of_likes_that_failed_can_be_asked_for_again_with_the_same_handle() {
+        use librespot_protocol::extended_metadata::BatchedExtensionResponse;
+        use protobuf::Message;
+        let songs: Vec<String> = (1..=31)
+            .map(|n| format!(r#"{{"uri":"spotify:track:{n:0>22}"}}"#))
+            .collect();
+        let context = format!(r#"{{"pages":[{{"tracks":[{}]}}]}}"#, songs.join(","));
+        let nothing = BatchedExtensionResponse::default()
+            .write_to_bytes()
+            .unwrap();
+        let http = FakeHttp::default()
+            .then(200, context.clone())
+            .then(200, nothing.clone())
+            .with(Err(SpotifyFailure::offline()))
+            .then(200, context)
+            .then(200, nothing);
+        let client = SpotifyClient::new(http);
+        let account = client.memory.account();
+        let (_, next, _) = client.likes(None, account, "nate", &access()).unwrap();
+        let handle = next.expect("31 songs make two pages");
+        assert!(!handle.contains("nate"));
+        let offline = client.likes(Some(&handle), account, "nate", &access());
+        assert_eq!(offline.unwrap_err().code, ErrorCode::Offline);
+        // Try again works, and then the handle is used up.
+        let (_, next, _) = client
+            .likes(Some(&handle), account, "nate", &access())
+            .unwrap();
+        assert_eq!(next, None);
+        let again = client.likes(Some(&handle), account, "nate", &access());
+        assert_eq!(again.unwrap_err().code, ErrorCode::SignedOut);
+        let urls = client.http.urls();
+        assert_eq!(urls.len(), 5, "nothing is asked for a used handle");
+        assert!(urls[0].ends_with("/context-resolve/v1/spotify:user:nate:collection"));
     }
 
     const PATHFINDER_SONG: &str = r#"{"data":{"searchV2":{"tracksV2":{"items":[{"item":{"data":{

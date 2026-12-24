@@ -281,7 +281,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_handle_leaves_the_add_on_and_it_works_once_for_its_own_sign_in() {
+    fn only_a_handle_leaves_the_add_on_and_it_lasts_until_its_page_came() {
         use crate::memory::Memory;
         let memory = Memory::default();
         let place = |account| Cursor {
@@ -295,18 +295,25 @@ mod tests {
             !handle.contains("nate"),
             "no account name in what Banana gets"
         );
-        assert_eq!(memory.take_cursor(&handle), Some(place(0)));
-        assert_eq!(memory.take_cursor(&handle), None, "once");
+        // A page that failed is asked for again with the same handle.
+        assert_eq!(memory.cursor(&handle), Some(place(0)));
+        assert_eq!(
+            memory.cursor(&handle),
+            Some(place(0)),
+            "still there after a failure"
+        );
+        memory.used_cursor(&handle);
+        assert_eq!(memory.cursor(&handle), None, "gone once its page came");
         let other = memory.hand_out(place(0)).unwrap();
         assert_ne!(other, handle);
         assert_eq!(
-            memory.take_cursor(&format!("{}0", &other[..31])),
+            memory.cursor(&format!("{}0", &other[..31])),
             None,
             "a changed handle names nothing"
         );
         memory.sign_out();
         assert_eq!(
-            memory.take_cursor(&other),
+            memory.cursor(&other),
             None,
             "nor one from before a sign-out"
         );
