@@ -12,6 +12,11 @@ path = "src/lib.rs"
 name = "banana-spotify"
 path = "src/main.rs"
 
+[features]
+# Test builds only: one line per call for the account's own listening in `home-check.log` in the add-on's folder, with
+# the status and a fixed word for the reason. Never in a release.
+home-check = []
+
 [dependencies]
 # Pinned to librespot dev (15e02e86) because crates.io 0.8.0 fails to compile with current vergen-lib resolution.
 librespot-core = { git = "https://github.com/librespot-org/librespot", rev = "15e02e86c72d96dd39d548e3749f00abe39ffdde", default-features = false, features = ["rustls-tls-webpki-roots"] }

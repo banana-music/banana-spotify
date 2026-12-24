@@ -227,6 +227,17 @@ pub(crate) mod tests {
         format!("spotify:track:{n:0>22}")
     }
 
+    /// The answer for one playlist named `name`, with one song.
+    pub(crate) fn named(name: &str) -> Vec<u8> {
+        let mut list =
+            SelectedListContent::parse_from_bytes(&answer(&[song(1)], Vec::new(), 1)).unwrap();
+        let mut attributes = ListAttributes::new();
+        attributes.set_name(name.into());
+        list.attributes = Some(attributes).into();
+        list.set_owner_username("nate".into());
+        list.write_to_bytes().unwrap()
+    }
+
     pub(crate) fn meta(name: &str, owner: &str, length: i32, picture: &[u8]) -> MetaItem {
         let mut meta = MetaItem::new();
         let mut attributes = ListAttributes::new();

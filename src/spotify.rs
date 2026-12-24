@@ -29,8 +29,8 @@ use crate::memory::{KeptPlaylist, Memory, Page, Service};
 use crate::pages;
 use crate::playlists;
 use crate::protocol::{
-    Credit, ErrorCode, MAX_CREDITS, MAX_QUERY_BYTES, MAX_TRACKS, MAX_URL_BYTES, Release, Track,
-    is_sign_in_url, is_user_code,
+    Credit, ErrorCode, HomeRow, MAX_CREDITS, MAX_HOME_PICKS, MAX_QUERY_BYTES, MAX_TRACKS,
+    MAX_URL_BYTES, Release, ReleaseKind, Track, is_sign_in_url, is_user_code,
 };
 use crate::search;
 
@@ -489,6 +489,91 @@ impl<H: SpotifyHttp> SpotifyClient<H> {
         Ok(response)
     }
 
+    /// One call for the account's own listening, through the Web API with the sign-in's token: a 200 gives its body, a
+    /// refused right (401, 403) is `unsupported` and a wait is `rateLimited`. Nothing is asked again on its own.
+    fn history_call(
+        &self,
+        call: &str,
+        url: &str,
+        access: &Access,
+    ) -> Result<Vec<u8>, SpotifyFailure> {
+        let response = match self.ask(Service::WebApi, &json_get(url.to_owned()), access) {
+            Ok(response) => response,
+            Err(failure) => {
+                let waited = failure.code == ErrorCode::RateLimited;
+                note_history(
+                    call,
+                    if waited { 429 } else { 0 },
+                    if waited { "wait" } else { "no-answer" },
+                );
+                return Err(failure);
+            }
+        };
+        note_history(
+            call,
+            response.status,
+            history_reason(response.status, &response.body),
+        );
+        match response.status {
+            200 => Ok(response.body),
+            401 | 403 => Err(SpotifyFailure::unsupported()),
+            404 => Err(SpotifyFailure::not_found()),
+            _ => Err(SpotifyFailure::failed()),
+        }
+    }
+
+    /// Recently played for Banana's Home: the songs the account played lately, and a row of the albums and playlists they
+    /// were played from. A playlist is read for its name and picture, the first few of them only; one that can't be read is
+    /// left out of the row.
+    pub fn recent(&self, access: &Access) -> Result<(Vec<Track>, Vec<HomeRow>), SpotifyFailure> {
+        let body = self.history_call(
+            "recent",
+            "https://api.spotify.com/v1/me/player/recently-played?limit=50",
+            access,
+        )?;
+        let (tracks, from) = parse_recent_response(&body)?;
+        let mut collections = Vec::new();
+        let mut read = 0;
+        for place in from {
+            match place {
+                PlayedFrom::Album(release) => collections.push(*release),
+                PlayedFrom::Playlist(uri) if read < MAX_PLAYED_PLAYLISTS => {
+                    read += 1;
+                    let Some(path) = playlists::playlist_path(&uri) else {
+                        continue;
+                    };
+                    let found = self
+                        .playlist_service(&path, access)
+                        .and_then(|body| playlists::parse_playlist(&body, &uri));
+                    if let Ok(found) = found {
+                        collections.push(found.release);
+                    }
+                }
+                PlayedFrom::Playlist(_) => {}
+            }
+        }
+        collections.truncate(MAX_HOME_PICKS);
+        let rows = if collections.is_empty() {
+            Vec::new()
+        } else {
+            vec![HomeRow {
+                title: PLAYED_FROM_TITLE.to_owned(),
+                collections,
+            }]
+        };
+        Ok((tracks, rows))
+    }
+
+    /// Most played for Banana's Home: the songs the account played most over about the last six months.
+    pub fn top(&self, access: &Access) -> Result<Vec<Track>, SpotifyFailure> {
+        let body = self.history_call(
+            "top",
+            "https://api.spotify.com/v1/me/top/tracks?limit=50&time_range=medium_term",
+            access,
+        )?;
+        parse_top_response(&body)
+    }
+
     /// Searches songs the way Spotify's apps do, and through the Web API when Spotify does not take that query.
     pub fn search(&self, query: &str, access: &Access) -> Result<Vec<Track>, SpotifyFailure> {
         let trimmed = validate_query(query)?;
@@ -843,10 +928,178 @@ struct ApiArtist {
 
 #[derive(Deserialize)]
 struct ApiAlbum {
+    #[serde(default)]
+    id: Option<String>,
     name: Option<String>,
+    #[serde(default)]
+    album_type: Option<String>,
+    #[serde(default)]
+    artists: Vec<ApiArtist>,
     #[serde(default)]
     images: Vec<ApiImage>,
 }
+
+/// `/v1/me/player/recently-played`: the songs played lately, newest first, each with where it was played from.
+#[derive(Deserialize)]
+struct ApiRecentPage {
+    #[serde(default)]
+    items: Vec<ApiPlayed>,
+}
+
+#[derive(Deserialize)]
+struct ApiPlayed {
+    track: Option<ApiTrack>,
+    context: Option<ApiContext>,
+}
+
+#[derive(Deserialize)]
+struct ApiContext {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    uri: Option<String>,
+}
+
+/// Where songs of Recently played were played from, in the order they were played last: an album as its songs name it,
+/// or a playlist still to be read for its name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PlayedFrom {
+    Album(Box<Release>),
+    Playlist(String),
+}
+
+/// The most albums and playlists of Recently played, and of those the playlists read for their names.
+pub const MAX_PLAYED_FROM: usize = 10;
+pub const MAX_PLAYED_PLAYLISTS: usize = 4;
+/// The title of the row of albums and playlists on Banana's Home.
+pub const PLAYED_FROM_TITLE: &str = "Albums and playlists you played";
+
+/// Parses `/v1/me/player/recently-played`: the songs, each once, newest first, and the albums and playlists they were
+/// played from, each once, in the same order. A song played from an artist's page, the liked songs or nowhere counts only
+/// as a song.
+pub fn parse_recent_response(body: &[u8]) -> Result<(Vec<Track>, Vec<PlayedFrom>), SpotifyFailure> {
+    let page: ApiRecentPage = serde_json::from_slice(body).map_err(|_| SpotifyFailure::failed())?;
+    let (mut seen, mut places) = (HashSet::new(), HashSet::new());
+    let (mut tracks, mut from) = (Vec::new(), Vec::new());
+    for played in page.items {
+        let Some(item) = played.track else { continue };
+        let context = played
+            .context
+            .and_then(|context| Some((context.kind?, context.uri?)));
+        let album = match &context {
+            Some((kind, uri)) if kind == "album" => item
+                .album
+                .as_ref()
+                .and_then(album_release)
+                .filter(|release| &release.id == uri),
+            _ => None,
+        };
+        let playlist = match &context {
+            Some((kind, uri)) if kind == "playlist" && base62_of(uri, "playlist").is_some() => {
+                Some(uri.clone())
+            }
+            _ => None,
+        };
+        let Some(track) = map_api_track(item) else {
+            continue;
+        };
+        if seen.insert(track.id.clone()) && tracks.len() < MAX_TRACKS {
+            tracks.push(track);
+        }
+        let place = album
+            .map(|release| PlayedFrom::Album(Box::new(release)))
+            .or(playlist.map(PlayedFrom::Playlist));
+        if let Some(place) = place {
+            let key = match &place {
+                PlayedFrom::Album(release) => release.id.clone(),
+                PlayedFrom::Playlist(uri) => uri.clone(),
+            };
+            if from.len() < MAX_PLAYED_FROM && places.insert(key) {
+                from.push(place);
+            }
+        }
+    }
+    Ok((tracks, from))
+}
+
+/// Parses `/v1/me/top/tracks`: the songs the account played most, each once, most played first.
+pub fn parse_top_response(body: &[u8]) -> Result<Vec<Track>, SpotifyFailure> {
+    let page: ApiTracksPage = serde_json::from_slice(body).map_err(|_| SpotifyFailure::failed())?;
+    let mut seen = HashSet::new();
+    Ok(page
+        .items
+        .into_iter()
+        .flatten()
+        .filter_map(map_api_track)
+        .filter(|track| seen.insert(track.id.clone()))
+        .take(MAX_TRACKS)
+        .collect())
+}
+
+/// An album as a song of it names it.
+fn album_release(album: &ApiAlbum) -> Option<Release> {
+    let id = album.id.as_deref().filter(|id| is_base62_id(id))?;
+    let title = clean_text(album.name.as_deref()?)?;
+    let (artist, artists) = joined_credits(album.artists.iter().map(|artist| {
+        let uri = artist.id.as_ref().map(|id| format!("spotify:artist:{id}"));
+        (uri, artist.name.as_deref().unwrap_or(""))
+    }))?;
+    Some(Release {
+        id: format!("spotify:album:{id}"),
+        title,
+        kind: match album.album_type.as_deref() {
+            Some("single") => ReleaseKind::Single,
+            _ => ReleaseKind::Album,
+        },
+        artist,
+        artist_permalink: None,
+        permalink: format!("https://open.spotify.com/album/{id}"),
+        artwork_url: pick_artwork_url(&album.images),
+        release_year: None,
+        release_date: None,
+        track_count: None,
+        appears_on: false,
+        artists,
+    })
+}
+
+/// Why Spotify answered a call for the account's own listening as it did, as one fixed word, for the test build's log.
+pub fn history_reason(status: u16, body: &[u8]) -> &'static str {
+    match status {
+        200 => "ok",
+        401 => "signed-out",
+        403 if String::from_utf8_lossy(body)
+            .to_ascii_lowercase()
+            .contains("scope") =>
+        {
+            "missing-scope"
+        }
+        403 => "forbidden",
+        429 => "wait",
+        _ => "other",
+    }
+}
+
+/// In the test build only (feature `home-check`): one line for a call, with its time, its name, the status and the reason
+/// word, in `home-check.log` in the add-on's own folder. No token, account, song, artist or playlist name is written.
+#[cfg(feature = "home-check")]
+fn note_history(call: &str, status: u16, reason: &str) {
+    use std::io::Write;
+    let Some(dir) = std::env::var_os(DATA_DIR_ENV) else {
+        return;
+    };
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs());
+    if let Ok(mut file) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(Path::new(&dir).join("home-check.log"))
+    {
+        let _ = writeln!(file, "{secs} {call} {status} {reason}");
+    }
+}
+#[cfg(not(feature = "home-check"))]
+fn note_history(_call: &str, _status: u16, _reason: &str) {}
 
 #[derive(Deserialize)]
 pub(crate) struct ApiImage {
@@ -1117,6 +1370,22 @@ impl Lookups {
         let access = self.access(true)?;
         self.client
             .likes(cursor, self.account, &self.session.username(), &access)
+    }
+
+    /// Recently played for Banana's Home: see [`SpotifyClient::recent`].
+    pub fn recent(&self) -> Result<(Vec<Track>, Vec<HomeRow>), SpotifyFailure> {
+        self.client
+            .memory
+            .may_ask(Service::WebApi, Instant::now())?;
+        self.client.recent(&self.access(true)?)
+    }
+
+    /// Most played for Banana's Home: see [`SpotifyClient::top`].
+    pub fn top(&self) -> Result<Vec<Track>, SpotifyFailure> {
+        self.client
+            .memory
+            .may_ask(Service::WebApi, Instant::now())?;
+        self.client.top(&self.access(false)?)
     }
 
     /// One page of the account's playlists: see [`SpotifyClient::playlists`].
@@ -1487,6 +1756,129 @@ mod tests {
         BatchedExtensionResponse::default()
             .write_to_bytes()
             .unwrap()
+    }
+
+    fn played(n: usize, context: Option<(&str, String)>) -> serde_json::Value {
+        let album = format!("{n:0>22}").replacen('0', "A", 1);
+        serde_json::json!({
+            "track": {"id": format!("{n:0>22}"), "name": format!("Song {n}"), "duration_ms": 200000,
+                      "artists": [{"id": "MadeUpArtist0000000001", "name": "Band"}],
+                      "album": {"id": album, "name": format!("Album {n}"), "album_type": "album",
+                                "artists": [{"id": "MadeUpArtist0000000001", "name": "Band"}], "images": []}},
+            "played_at": "2026-12-24T12:00:00Z",
+            "context": context.map(|(kind, uri)| serde_json::json!({"type": kind, "uri": uri}))
+        })
+    }
+    fn album_of(n: usize) -> String {
+        format!(
+            "spotify:album:{}",
+            format!("{n:0>22}").replacen('0', "A", 1)
+        )
+    }
+
+    #[test]
+    fn recently_played_gives_its_songs_once_and_the_albums_and_playlists_they_came_from() {
+        use crate::playlists::tests::{named, playlist};
+        let body = serde_json::json!({"items": [
+            played(1, Some(("album", album_of(1)))),
+            played(2, Some(("playlist", playlist(7)))),
+            played(1, Some(("album", album_of(1)))),
+            played(3, Some(("artist", "spotify:artist:MadeUpArtist0000000001".into()))),
+            played(4, Some(("playlist", playlist(8)))),
+            played(5, None),
+        ]});
+        let http = FakeHttp::default()
+            .then(200, body.to_string())
+            .then(200, named("Road Mix"))
+            .then(404, "");
+        let client = SpotifyClient::new(http);
+        let (tracks, rows) = client.recent(&access()).unwrap();
+        let titles: Vec<_> = tracks.iter().map(|t| t.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            ["Song 1", "Song 2", "Song 3", "Song 4", "Song 5"],
+            "each song once, newest first"
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].title, PLAYED_FROM_TITLE);
+        let row: Vec<_> = rows[0]
+            .collections
+            .iter()
+            .map(|c| (c.title.as_str(), c.kind))
+            .collect();
+        assert_eq!(
+            row,
+            [
+                ("Album 1", ReleaseKind::Album),
+                ("Road Mix", ReleaseKind::Playlist)
+            ],
+            "the album once; a playlist that can't be read is left out; an artist page is no row entry"
+        );
+        assert_eq!(rows[0].collections[0].artist_permalink, None);
+        let urls = client.http.urls();
+        assert_eq!(
+            urls[0],
+            "https://api.spotify.com/v1/me/player/recently-played?limit=50"
+        );
+        assert_eq!(urls.len(), 3, "the two playlists, and nothing else");
+    }
+
+    #[test]
+    fn most_played_and_what_a_refused_right_or_a_wait_gives() {
+        let top = serde_json::json!({"items": [played(9, None)["track"], played(9, None)["track"], played(8, None)["track"]]});
+        let http = FakeHttp::default()
+            .then(200, top.to_string())
+            .then(
+                403,
+                r#"{"error":{"status":403,"message":"Insufficient client scope"}}"#,
+            )
+            .then(401, "");
+        let client = SpotifyClient::new(http);
+        let songs = client.top(&access()).unwrap();
+        assert_eq!(
+            songs.iter().map(|t| t.title.as_str()).collect::<Vec<_>>(),
+            ["Song 9", "Song 8"]
+        );
+        assert_eq!(
+            client.http.urls()[0],
+            "https://api.spotify.com/v1/me/top/tracks?limit=50&time_range=medium_term"
+        );
+        assert_eq!(
+            client.top(&access()).unwrap_err().code,
+            ErrorCode::Unsupported
+        );
+        assert_eq!(
+            client.recent(&access()).unwrap_err().code,
+            ErrorCode::Unsupported
+        );
+        assert_eq!(history_reason(200, b""), "ok");
+        assert_eq!(
+            history_reason(403, br#"{"error":{"message":"Insufficient client scope"}}"#),
+            "missing-scope"
+        );
+        assert_eq!(history_reason(403, b"{}"), "forbidden");
+        assert_eq!(history_reason(429, b""), "wait");
+        assert_eq!(history_reason(401, b""), "signed-out");
+        assert_eq!(history_reason(500, b""), "other");
+    }
+
+    #[test]
+    fn a_wait_for_the_web_api_is_kept_and_nothing_is_asked_meanwhile() {
+        let http = FakeHttp::default().then(429, "");
+        let client = SpotifyClient::new(http);
+        assert_eq!(
+            client.top(&access()).unwrap_err().code,
+            ErrorCode::RateLimited
+        );
+        assert_eq!(
+            client.recent(&access()).unwrap_err().code,
+            ErrorCode::RateLimited
+        );
+        assert_eq!(
+            client.http.urls().len(),
+            1,
+            "not asked again while Spotify wants quiet"
+        );
     }
 
     #[test]

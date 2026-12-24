@@ -70,7 +70,8 @@ fn manifest_matches_host_rules_and_declared_capabilities() {
             "browseTracks",
             "account",
             "play",
-            "library"
+            "library",
+            "home"
         ])
     );
     assert!(CARGO.contains("version = \"0.1.1\""));

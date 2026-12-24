@@ -6,7 +6,7 @@ use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
-const HELLO_REPLY: &str = r#"{"type":"hello","protocol":1,"capabilities":["search","resolve","browse","browseTracks","account","play","library"],"name":"Spotify (unofficial)"}"#;
+const HELLO_REPLY: &str = r#"{"type":"hello","protocol":1,"capabilities":["search","resolve","browse","browseTracks","account","play","library","home"],"name":"Spotify (unofficial)"}"#;
 
 fn start(data_dir: &Path) -> Child {
     Command::new(env!("CARGO_BIN_EXE_banana-spotify"))

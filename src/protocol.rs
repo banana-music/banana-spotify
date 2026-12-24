@@ -21,7 +21,7 @@ pub const MAX_QUERY_BYTES: usize = 120;
 pub const MAX_URL_BYTES: usize = 500;
 pub const MAX_USER_CODE_CHARS: usize = 32;
 pub const MAX_DURATION_MS: u32 = 24 * 60 * 60 * 1000;
-pub const CAPABILITIES: [&str; 7] = [
+pub const CAPABILITIES: [&str; 8] = [
     "search",
     "resolve",
     "browse",
@@ -29,7 +29,11 @@ pub const CAPABILITIES: [&str; 7] = [
     "account",
     "play",
     "library",
+    "home",
 ];
+/// The most rows a Home answer holds, and the albums and playlists in one.
+pub const MAX_HOME_ROWS: usize = 3;
+pub const MAX_HOME_PICKS: usize = 20;
 /// The longest `next` cursor Banana takes back.
 pub const MAX_CURSOR_BYTES: usize = 400;
 
@@ -144,6 +148,11 @@ pub enum HostMessage {
         #[serde(default)]
         cursor: Option<String>,
     },
+    /// One shelf of Banana's Home. The account's shelves come only while it is signed in.
+    Home {
+        id: u32,
+        shelf: HomeShelf,
+    },
     /// Start a track. `id` names this play: every later playback message and event carries it.
     Play {
         id: u32,
@@ -185,6 +194,28 @@ pub enum PlaybackState {
 pub enum FailReason {
     /// Spotify refused the song's key. Banana can then play the account's songs another way.
     KeyRefused,
+}
+
+/// The shelves of Banana's Home. This add-on has `recent` and `top`, both made of what the account played.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum HomeShelf {
+    Trending,
+    Picks,
+    /// The songs the account played lately, and the albums and playlists they were played from.
+    Recent,
+    Feed,
+    ForYou,
+    /// The songs the account played most.
+    Top,
+}
+
+/// A row of albums and playlists under a title of the add-on's.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HomeRow {
+    pub title: String,
+    pub collections: Vec<Release>,
 }
 
 /// The lists Banana can ask for. This add-on has liked songs and the account's playlists.
@@ -341,6 +372,14 @@ pub enum AddonMessage {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         incomplete: bool,
     },
+    /// A shelf of Home: songs, and rows of albums and playlists. An empty shelf has neither.
+    Home {
+        id: u32,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        tracks: Vec<Track>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        rows: Vec<HomeRow>,
+    },
     /// A page of the songs of a playlist. `next` and `incomplete` are as in `Library`.
     ArtistTracks {
         id: u32,
@@ -406,6 +445,20 @@ impl AddonMessage {
             && !features.appears_on
         {
             collections.retain(|one| !one.appears_on);
+        }
+        if let Self::Home { tracks, rows, .. } = &mut self {
+            if !features.artists {
+                tracks.iter_mut().for_each(|track| track.artists.clear());
+                rows.iter_mut()
+                    .flat_map(|row| row.collections.iter_mut())
+                    .for_each(|one| one.artists.clear());
+            }
+            if !features.release_date {
+                rows.iter_mut()
+                    .flat_map(|row| row.collections.iter_mut())
+                    .for_each(|one| one.release_date = None);
+            }
+            return self;
         }
         let (tracks, releases): (&mut [Track], &mut [Release]) = match &mut self {
             Self::Results { tracks, .. } | Self::ArtistTracks { tracks, .. } => (tracks, &mut []),
@@ -483,6 +536,19 @@ impl AddonMessage {
             Self::Collection {
                 collection, tracks, ..
             } => tracks_fit(tracks) && collection.artists.len() <= MAX_CREDITS,
+            Self::Home { tracks, rows, .. } => {
+                tracks_fit(tracks)
+                    && rows.len() <= MAX_HOME_ROWS
+                    && rows.iter().all(|row| {
+                        !row.title.trim().is_empty()
+                            && row.collections.len() <= MAX_HOME_PICKS
+                            && row.collections.iter().all(|one| {
+                                !one.appears_on
+                                    && one.artist_permalink.is_none()
+                                    && one.artists.len() <= MAX_CREDITS
+                            })
+                    })
+            }
             Self::Account {
                 signed_in,
                 display,
@@ -533,6 +599,7 @@ pub fn decode_host(body: &[u8]) -> Result<HostMessage, FrameError> {
         Some("artistTracks") => &["type", "id", "ref"],
         Some("library") if object.contains_key("cursor") => &["type", "id", "list", "cursor"],
         Some("library") => &["type", "id", "list"],
+        Some("home") => &["type", "id", "shelf"],
         Some("play") => &["type", "id", "track", "positionMs"],
         Some("pause" | "resume" | "stop") => &["type", "id"],
         Some("seek") => &["type", "id", "positionMs"],
