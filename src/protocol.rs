@@ -21,7 +21,15 @@ pub const MAX_QUERY_BYTES: usize = 120;
 pub const MAX_URL_BYTES: usize = 500;
 pub const MAX_USER_CODE_CHARS: usize = 32;
 pub const MAX_DURATION_MS: u32 = 24 * 60 * 60 * 1000;
-pub const CAPABILITIES: [&str; 6] = ["search", "resolve", "browse", "account", "play", "library"];
+pub const CAPABILITIES: [&str; 7] = [
+    "search",
+    "resolve",
+    "browse",
+    "browseTracks",
+    "account",
+    "play",
+    "library",
+];
 /// The longest `next` cursor Banana takes back.
 pub const MAX_CURSOR_BYTES: usize = 400;
 
@@ -111,11 +119,19 @@ pub enum HostMessage {
         #[serde(rename = "ref")]
         target: String,
     },
-    /// An album's page. The reference is `spotify:album:<id>`.
+    /// An album's or a playlist's page. The reference is `spotify:album:<id>` or `spotify:playlist:<id>`.
     Collection {
         id: u32,
         #[serde(rename = "ref")]
         target: String,
+    },
+    /// One page of the songs of a page, a playlist's here. `cursor` is the `next` of the page before.
+    ArtistTracks {
+        id: u32,
+        #[serde(rename = "ref")]
+        target: String,
+        #[serde(default)]
+        cursor: Option<String>,
     },
     Account {
         id: u32,
@@ -171,7 +187,7 @@ pub enum FailReason {
     KeyRefused,
 }
 
-/// The lists Banana can ask for. This add-on has liked songs only.
+/// The lists Banana can ask for. This add-on has liked songs and the account's playlists.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum LibraryList {
@@ -214,6 +230,8 @@ pub enum ReleaseKind {
     Album,
     Ep,
     Single,
+    /// Only in a `collection` answer for a playlist and in the list of the account's playlists.
+    Playlist,
 }
 
 /// An album, EP or single: one of an artist's releases, or the subject of a `collection` answer.
@@ -310,13 +328,25 @@ pub enum AddonMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         user_code: Option<String>,
     },
-    /// A page of liked songs, newest first. `next` asks for the page after; it is left out after the last one.
+    /// A page of liked songs, newest first, or of the account's playlists. `next` asks for the page after; it is left out
+    /// after the last one.
     Library {
+        id: u32,
+        tracks: Vec<Track>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        collections: Vec<Release>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next: Option<String>,
+        /// The list goes on past what the add-on could reach.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        incomplete: bool,
+    },
+    /// A page of the songs of a playlist. `next` and `incomplete` are as in `Library`.
+    ArtistTracks {
         id: u32,
         tracks: Vec<Track>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         next: Option<String>,
-        /// The list goes on past what the add-on could reach.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         incomplete: bool,
     },
@@ -378,7 +408,12 @@ impl AddonMessage {
             collections.retain(|one| !one.appears_on);
         }
         let (tracks, releases): (&mut [Track], &mut [Release]) = match &mut self {
-            Self::Results { tracks, .. } | Self::Library { tracks, .. } => (tracks, &mut []),
+            Self::Results { tracks, .. } | Self::ArtistTracks { tracks, .. } => (tracks, &mut []),
+            Self::Library {
+                tracks,
+                collections,
+                ..
+            } => (tracks, collections),
             Self::Artist {
                 tracks,
                 collections,
@@ -414,7 +449,22 @@ impl AddonMessage {
                     && name.as_ref().is_none_or(|n| n.chars().count() <= 60)
             }
             Self::Results { tracks, .. } => tracks_fit(tracks),
-            Self::Library { tracks, next, .. } => {
+            Self::Library {
+                tracks,
+                collections,
+                next,
+                ..
+            } => {
+                tracks_fit(tracks)
+                    && collections.len() <= MAX_COLLECTIONS
+                    && collections.iter().all(|one| {
+                        one.kind == ReleaseKind::Playlist
+                            && !one.appears_on
+                            && one.artists.is_empty()
+                    })
+                    && next.as_deref().is_none_or(is_cursor)
+            }
+            Self::ArtistTracks { tracks, next, .. } => {
                 tracks_fit(tracks) && next.as_deref().is_none_or(is_cursor)
             }
             Self::Artist {
@@ -479,6 +529,8 @@ pub fn decode_host(body: &[u8]) -> Result<HostMessage, FrameError> {
         Some("resolve") => &["type", "id", "url"],
         Some("artist" | "collection") => &["type", "id", "ref"],
         Some("account") => &["type", "id", "action"],
+        Some("artistTracks") if object.contains_key("cursor") => &["type", "id", "ref", "cursor"],
+        Some("artistTracks") => &["type", "id", "ref"],
         Some("library") if object.contains_key("cursor") => &["type", "id", "list", "cursor"],
         Some("library") => &["type", "id", "list"],
         Some("play") => &["type", "id", "track", "positionMs"],
@@ -847,6 +899,7 @@ mod tests {
         let page = AddonMessage::Library {
             id: 12,
             tracks: vec![song],
+            collections: Vec::new(),
             next: Some("1.30./a".into()),
             incomplete: false,
         };
@@ -868,6 +921,7 @@ mod tests {
         let last = AddonMessage::Library {
             id: 12,
             tracks: Vec::new(),
+            collections: Vec::new(),
             next: None,
             incomplete: true,
         };
@@ -878,6 +932,7 @@ mod tests {
         let bad_next = AddonMessage::Library {
             id: 12,
             tracks: Vec::new(),
+            collections: Vec::new(),
             next: Some("a\"b".into()),
             incomplete: false,
         };
@@ -890,6 +945,76 @@ mod tests {
         assert_eq!(
             body(signed_out, Features::default()),
             r#"{"type":"error","id":12,"code":"signedOut"}"#
+        );
+    }
+
+    #[test]
+    fn playlist_frames_match_host_contract() {
+        assert_eq!(
+            decode_host(br#"{"type":"artistTracks","id":14,"ref":"spotify:playlist:MadeUpPlaylist00000002","cursor":"0123456789abcdef0123456789abcdef"}"#)
+                .unwrap(),
+            HostMessage::ArtistTracks {
+                id: 14,
+                target: "spotify:playlist:MadeUpPlaylist00000002".into(),
+                cursor: Some("0123456789abcdef0123456789abcdef".into())
+            }
+        );
+        assert_eq!(
+            decode_host(br#"{"type":"artistTracks","id":15,"ref":"spotify:playlist:MadeUpPlaylist00000002"}"#).unwrap(),
+            HostMessage::ArtistTracks {
+                id: 15,
+                target: "spotify:playlist:MadeUpPlaylist00000002".into(),
+                cursor: None
+            }
+        );
+        let playlist = Release {
+            id: "spotify:playlist:MadeUpPlaylist00000001".into(),
+            title: "Drive".into(),
+            kind: ReleaseKind::Playlist,
+            artist: "nate".into(),
+            artist_permalink: None,
+            permalink: "https://open.spotify.com/playlist/MadeUpPlaylist00000001".into(),
+            artwork_url: None,
+            release_year: None,
+            release_date: None,
+            track_count: Some(40),
+            appears_on: false,
+            artists: Vec::new(),
+        };
+        let page = AddonMessage::Library {
+            id: 16,
+            tracks: Vec::new(),
+            collections: vec![playlist.clone()],
+            next: None,
+            incomplete: false,
+        };
+        let frame =
+            encode_frame(&page.for_features(Features::parse("artists releaseDate"))).unwrap();
+        assert_eq!(
+            String::from_utf8(frame[4..].to_vec()).unwrap(),
+            r#"{"type":"library","id":16,"tracks":[],"collections":[{"id":"spotify:playlist:MadeUpPlaylist00000001","title":"Drive","kind":"playlist","artist":"nate","permalink":"https://open.spotify.com/playlist/MadeUpPlaylist00000001","trackCount":40}]}"#
+        );
+        // Only playlists go in the list of playlists.
+        let mut album = playlist.clone();
+        album.kind = ReleaseKind::Album;
+        let wrong = AddonMessage::Library {
+            id: 16,
+            tracks: Vec::new(),
+            collections: vec![album],
+            next: None,
+            incomplete: false,
+        };
+        assert_eq!(encode_frame(&wrong), Err(FrameError::Malformed));
+        let songs = AddonMessage::ArtistTracks {
+            id: 17,
+            tracks: Vec::new(),
+            next: Some("0123456789abcdef0123456789abcdef".into()),
+            incomplete: true,
+        };
+        let frame = encode_frame(&songs).unwrap();
+        assert_eq!(
+            String::from_utf8(frame[4..].to_vec()).unwrap(),
+            r#"{"type":"artistTracks","id":17,"tracks":[],"next":"0123456789abcdef0123456789abcdef","incomplete":true}"#
         );
     }
 

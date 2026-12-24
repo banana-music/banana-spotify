@@ -6,7 +6,7 @@ use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
-const HELLO_REPLY: &str = r#"{"type":"hello","protocol":1,"capabilities":["search","resolve","browse","account","play","library"],"name":"Spotify (unofficial)"}"#;
+const HELLO_REPLY: &str = r#"{"type":"hello","protocol":1,"capabilities":["search","resolve","browse","browseTracks","account","play","library"],"name":"Spotify (unofficial)"}"#;
 
 fn start(data_dir: &Path) -> Child {
     Command::new(env!("CARGO_BIN_EXE_banana-spotify"))
@@ -164,7 +164,7 @@ fn hello_account_search_resolve_and_shutdown_round_trip_cleanly() {
             r#""list":"likes","cursor":"0.30./context-resolve/v1/x""#,
             "signedOut",
         ),
-        (15, r#""list":"playlists""#, "unsupported"),
+        (15, r#""list":"playlists""#, "signedOut"),
         (16, r#""list":"following""#, "unsupported"),
     ] {
         send(
@@ -176,6 +176,16 @@ fn hello_account_search_resolve_and_shutdown_round_trip_cleanly() {
             format!(r#"{{"type":"error","id":{id},"code":"{code}"}}"#)
         );
     }
+
+    // Only a playlist's songs come a page at a time.
+    send(
+        &mut stdin,
+        r#"{"type":"artistTracks","id":17,"ref":"spotify:album:4aawyAB9vmqN3uQ7FjRGTy"}"#,
+    );
+    assert_eq!(
+        recv(&mut stdout),
+        r#"{"type":"error","id":17,"code":"unsupported"}"#
+    );
 
     send(&mut stdin, r#"{"type":"shutdown"}"#);
     drop(stdin);

@@ -9,6 +9,7 @@ pub mod library;
 pub mod memory;
 pub mod pages;
 pub mod playback;
+pub mod playlists;
 pub mod protocol;
 pub mod search;
 pub mod spotify;

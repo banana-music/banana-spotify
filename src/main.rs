@@ -125,7 +125,22 @@ fn serve(
             HostMessage::Collection { id, target } if is_page_uri(&target, "album") => {
                 hand_over(Work::Page { id, uri: target })?;
             }
-            HostMessage::Artist { id, .. } | HostMessage::Collection { id, .. } => {
+            HostMessage::Collection { id, target } if is_page_uri(&target, "playlist") => {
+                hand_over(Work::Playlist { id, uri: target })?;
+            }
+            // Only a playlist's songs come a page at a time: an artist's and an album's come with their page.
+            HostMessage::ArtistTracks { id, target, cursor }
+                if is_page_uri(&target, "playlist") =>
+            {
+                hand_over(Work::PlaylistTracks {
+                    id,
+                    uri: target,
+                    cursor,
+                })?;
+            }
+            HostMessage::Artist { id, .. }
+            | HostMessage::Collection { id, .. }
+            | HostMessage::ArtistTracks { id, .. } => {
                 send(&error_reply(id, SpotifyFailure::unsupported()))?;
             }
             HostMessage::Library {
@@ -133,7 +148,12 @@ fn serve(
                 list: LibraryList::Likes,
                 cursor,
             } => hand_over(Work::Likes { id, cursor })?,
-            // Playlists and followed artists are not read yet.
+            HostMessage::Library {
+                id,
+                list: LibraryList::Playlists,
+                cursor,
+            } => hand_over(Work::Playlists { id, cursor })?,
+            // The account's list of playlists holds the followed ones too. Followed artists are not read yet.
             HostMessage::Library { id, .. } => {
                 send(&error_reply(id, SpotifyFailure::unsupported()))?;
             }
@@ -179,6 +199,22 @@ enum Work {
     /// A page of liked songs.
     Likes {
         id: u32,
+        cursor: Option<String>,
+    },
+    /// A page of the account's playlists.
+    Playlists {
+        id: u32,
+        cursor: Option<String>,
+    },
+    /// A playlist's page.
+    Playlist {
+        id: u32,
+        uri: String,
+    },
+    /// A page of a playlist's songs.
+    PlaylistTracks {
+        id: u32,
+        uri: String,
         cursor: Option<String>,
     },
     /// A play that [`Playback::want`] has noted, waiting for the session.
@@ -254,10 +290,44 @@ fn work(
                 Ok(AddonMessage::Library {
                     id,
                     tracks,
+                    collections: Vec::new(),
                     next,
                     incomplete,
                 })
             }),
+            Work::Playlists { id, .. } if !runtime.account_status().0 => {
+                Some(error_reply(id, SpotifyFailure::signed_out()))
+            }
+            Work::Playlists { id, cursor } => aside(id, runtime.lookups(), move |lookups| {
+                let (collections, next, incomplete) = lookups.playlists(cursor.as_deref())?;
+                Ok(AddonMessage::Library {
+                    id,
+                    tracks: Vec::new(),
+                    collections,
+                    next,
+                    incomplete,
+                })
+            }),
+            Work::Playlist { id, uri } => aside(id, runtime.lookups(), move |lookups| {
+                let (collection, tracks) = lookups.playlist(&uri)?;
+                Ok(AddonMessage::Collection {
+                    id,
+                    collection,
+                    tracks,
+                })
+            }),
+            Work::PlaylistTracks { id, uri, cursor } => {
+                aside(id, runtime.lookups(), move |lookups| {
+                    let (tracks, next, incomplete) =
+                        lookups.playlist_tracks(&uri, cursor.as_deref())?;
+                    Ok(AddonMessage::ArtistTracks {
+                        id,
+                        tracks,
+                        next,
+                        incomplete,
+                    })
+                })
+            }
             // A play that Banana has stopped or replaced since it was asked for is not worth a connection.
             Work::Play { id } if !shared(playback).is_wanted(id) => None,
             Work::Play { id } => match runtime.connected_session() {
@@ -341,7 +411,13 @@ fn next_index(queue: &VecDeque<Work>) -> usize {
     let first_that_is_not_a_lookup = queue.iter().position(|job| {
         !matches!(
             job,
-            Work::Search { .. } | Work::Resolve { .. } | Work::Page { .. } | Work::Likes { .. }
+            Work::Search { .. }
+                | Work::Resolve { .. }
+                | Work::Page { .. }
+                | Work::Likes { .. }
+                | Work::Playlists { .. }
+                | Work::Playlist { .. }
+                | Work::PlaylistTracks { .. }
         )
     });
     match first_that_is_not_a_lookup {
@@ -432,6 +508,9 @@ mod tests {
             | Work::Resolve { id, .. }
             | Work::Page { id, .. }
             | Work::Likes { id, .. }
+            | Work::Playlists { id, .. }
+            | Work::Playlist { id, .. }
+            | Work::PlaylistTracks { id, .. }
             | Work::Play { id } => *id,
         }
     }

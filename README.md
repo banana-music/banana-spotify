@@ -18,6 +18,7 @@ An optional add-on for [Banana](https://github.com/banana-music/banana) that con
 - Search Spotify from Banana's search bar and open Spotify tracks.
 - Open Spotify artist and album pages in Banana, with top songs, albums, singles and EPs, and the albums of others an artist appears on.
 - Show your Spotify liked songs in Banana's Liked songs, newest first, read only. Not tried with a real account yet.
+- List your Spotify playlists, own and followed, and open one with its songs, read only. Not tried with a real account yet.
 - Sign in from Banana's Settings. Banana opens a Spotify window for the add-on it installed. For a copy you put in by hand it shows Spotify's address and a code instead, and your browser opens only when you press Open link.
 - Play music with your Premium account inside Banana, with play, pause, resume, stop, seek, and volume controls.
 - Keep your sign-in inside the add-on's own sandboxed data folder (`BANANA_ADDON_DATA`). Signing out deletes the stored credentials and cached audio files.
@@ -33,7 +34,7 @@ To remove it, press Uninstall and then Confirm uninstall on the same card. That 
 ## Known problems
 
 - For some accounts Spotify refuses the keys that songs need, so search and pages work but nothing plays. This is [librespot issue #1649](https://github.com/librespot-org/librespot/issues/1649), on Spotify's side. This add-on can't fix it.
-- The search query, the metadata service and the liked songs list are undocumented, so Spotify can break them without notice.
+- The search query, the metadata service, the liked songs list and the playlist service are undocumented, so Spotify can break them without notice.
 
 ## What has been tested
 
@@ -43,7 +44,7 @@ To remove it, press Uninstall and then Confirm uninstall on the same card. That 
 
 ## For developers
 
-`addon.json` declares `["search", "resolve", "browse", "account", "play", "library"]`. Of the `library` lists it answers `likes` only, and `unsupported` for the others. The wire messages are described in Banana's `docs/addons.md`.
+`addon.json` declares `["search", "resolve", "browse", "browseTracks", "account", "play", "library"]`. Of the `library` lists it answers `likes` and `playlists`, and `unsupported` for the others. `artistTracks` is answered for a `spotify:playlist:<id>` only. The wire messages are described in Banana's `docs/addons.md`.
 
 ## Current status
 
@@ -56,15 +57,16 @@ Every request uses the signed-in `librespot` session's `login5` bearer token (`S
 | Search | The `searchTracks` query on `api-partner.spotify.com/pathfinder`, as in Spotify's own apps. If Spotify refuses that query, `api.spotify.com/v1/search`, which gives at most 10 songs. |
 | Artist and album pages | Spotify's metadata service (`extended-metadata` on the session's access point), in two requests: one for the page and one for all its songs and releases. |
 | Liked songs | The context `spotify:user:<name>:collection` from `context-resolve` on the session's access point, as librespot's `SpClient::get_context` names it, then the songs' details from the metadata service. Pages of 30. The place in the list stays in the add-on's memory; Banana gets only a random handle for it, which works again after a failed page and not after a sign-out. A next answer is followed only on `/context-resolve/v1/` and `/collection/v1/`. |
+| Playlists | The account's list from `/playlist/v2/user/<name>/rootlist` and a playlist from `/playlist/v2/playlist/<id>` on the session's access point, the requests librespot's `SpClient::get_rootlist` and `SpClient::get_playlist` make, then the songs' details from the metadata service. The list comes 30 at a time and a playlist's songs 50 at a time, each next page by a random handle as for liked songs. Folders are left out, and a playlist's picture is passed on only when it is on `i.scdn.co`. |
 | Links | `api.spotify.com/v1/tracks/{id}` |
 
-The first three are undocumented and can change without notice. Whether Spotify gives the liked songs to a sign-in that asked only for `streaming` is not known yet; when it refuses, the add-on answers `unsupported` and playback is not touched. `src/search.rs` holds the hash that names the search query. When Spotify drops that query, the hash needs an update.
+The first four are undocumented and can change without notice. Whether Spotify gives the liked songs to a sign-in that asked only for `streaming` is not known yet; when it refuses, the add-on answers `unsupported` and playback is not touched. `src/search.rs` holds the hash that names the search query. When Spotify drops that query, the hash needs an update.
 
 After a 429 the add-on sends nothing more to that service until the time Spotify named, or for 30 seconds. It keeps the last 32 pages in memory for 10 minutes and writes none of them to disk. Signing out empties them.
 
 `BANANA_ADDON_FEATURES` tells the add-on which optional fields this Banana reads. Without it, credited artists, release dates and the albums of others are left out.
 
-Results map to Banana's `Track` contract: tracks without a valid 22-character base62 id, title, or artist are dropped, control characters are stripped, artwork is restricted to `https://i.scdn.co` or `https://mosaic.scdn.co`, duplicates are removed by id, and answers are capped at 50 tracks.
+Results map to Banana's `Track` contract: tracks without a valid 22-character base62 id, title, or artist are dropped, control characters are stripped, artwork is restricted to `https://i.scdn.co/image/<40 hex digits>`, the one form Banana downloads, duplicates are removed by id, and answers are capped at 50 tracks.
 
 `src/playback.rs` drives a `librespot` player with the `rodio` sink and `SoftMixer`. `playback` messages report `playing`, `paused`, `ended` or `failed` with `positionMs` once a second, and carry the id of the play they belong to.
 

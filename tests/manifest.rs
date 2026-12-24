@@ -63,7 +63,15 @@ fn manifest_matches_host_rules_and_declared_capabilities() {
     );
     assert_eq!(
         provider["capabilities"],
-        serde_json::json!(["search", "resolve", "browse", "account", "play", "library"])
+        serde_json::json!([
+            "search",
+            "resolve",
+            "browse",
+            "browseTracks",
+            "account",
+            "play",
+            "library"
+        ])
     );
     assert!(CARGO.contains("version = \"0.1.1\""));
     assert!(CARGO.contains("name = \"banana-spotify\""));
