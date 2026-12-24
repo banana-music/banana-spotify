@@ -570,9 +570,9 @@ impl<H: SpotifyHttp> SpotifyClient<H> {
         Ok(page)
     }
 
-    /// One page of the account's liked songs, the cursor of the page after it, and whether the list goes on past what the
+    /// One page of the account's liked songs, the handle of the page after it, and whether the list goes on past what the
     /// add-on can reach. `cursor` is the `next` of the page before, or none for the first; `account` is
-    /// [`Memory::account`], so a cursor of another account is refused.
+    /// [`Memory::account`]. Each handle works once, and none from before a sign-out does.
     pub fn likes(
         &self,
         cursor: Option<&str>,
@@ -585,13 +585,14 @@ impl<H: SpotifyHttp> SpotifyClient<H> {
                 library::first_path(username).ok_or_else(SpotifyFailure::failed)?,
                 0,
             ),
-            Some(raw) => {
-                let cursor =
-                    library::Cursor::decode(raw).ok_or_else(SpotifyFailure::unsupported)?;
-                if cursor.account != account {
-                    return Err(SpotifyFailure::signed_out());
-                }
-                (cursor.path, cursor.skip)
+            // A handle that names nothing was made up, used already, or belongs to a sign-in that has ended.
+            Some(handle) => {
+                let place = library::is_handle(handle)
+                    .then(|| self.memory.take_cursor(handle))
+                    .flatten()
+                    .filter(|place| place.account == account)
+                    .ok_or_else(SpotifyFailure::signed_out)?;
+                (place.path, place.skip)
             }
         };
         let url = Url::parse(&access.base_url)
@@ -607,6 +608,12 @@ impl<H: SpotifyHttp> SpotifyClient<H> {
             _ => return Err(SpotifyFailure::failed()),
         };
         let (uris, next, unreachable) = library::cut(&listing, account, &path, skip);
+        // The place stays here; Banana gets a handle for it. Without one the list cannot go on, and says so.
+        let (next, unreachable) = match next.map(|place| self.memory.hand_out(place)) {
+            Some(Some(handle)) => (Some(handle), unreachable),
+            Some(None) => (None, true),
+            None => (None, unreachable),
+        };
         let tracks = if uris.is_empty() {
             Vec::new()
         } else {

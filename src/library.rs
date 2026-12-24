@@ -10,6 +10,8 @@ use crate::spotify::{SpotifyFailure, base62_of};
 use serde::Deserialize;
 use std::collections::HashSet;
 
+/// The only places on the service a next answer may be: the collection, resolved as a context.
+const ALLOWED: [&str; 2] = ["/context-resolve/v1/", "/collection/v1/"];
 /// Banana asks for pages of about 30.
 pub const PAGE_SIZE: usize = 30;
 /// The most songs taken from one answer, so a cursor never points past what one answer can hold.
@@ -69,8 +71,7 @@ pub fn first_path(username: &str) -> Option<String> {
 /// A path on the service, as Spotify names it (`hm://...`) or as this add-on keeps it.
 fn service_path(raw: &str) -> Option<String> {
     let path = raw.strip_prefix("hm:/").unwrap_or(raw);
-    let fine = path.starts_with('/')
-        && !path.starts_with("//")
+    let fine = ALLOWED.iter().any(|start| path.starts_with(start))
         && !path.contains("..")
         && !path.contains('\\')
         && !path.contains('@')
@@ -120,42 +121,22 @@ pub fn parse(body: &[u8]) -> Result<Listing, SpotifyFailure> {
     Ok(listing)
 }
 
-/// The place in the list: the account it belongs to, the answer, and how many of its songs were sent already.
-#[derive(Debug, PartialEq, Eq)]
+/// The place in the list: the account it belongs to, the answer, and how many of its songs were sent already. It stays in
+/// the add-on ([`crate::memory::Memory::hand_out`]); Banana only gets a random handle for it.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Cursor {
     pub account: u64,
     pub skip: usize,
     pub path: String,
 }
 
-impl Cursor {
-    pub fn encode(&self) -> String {
-        format!("{}.{}.{}", self.account, self.skip, self.path)
-    }
-
-    pub fn decode(raw: &str) -> Option<Self> {
-        if !is_cursor(raw) {
-            return None;
-        }
-        let mut parts = raw.splitn(3, '.');
-        let account = parts.next()?.parse().ok()?;
-        let skip: usize = parts.next()?.parse().ok()?;
-        let path = service_path(parts.next()?)?;
-        (skip < MAX_PER_ANSWER).then_some(Self {
-            account,
-            skip,
-            path,
-        })
-    }
-}
-
-/// The songs to send from `listing`, past `skip`, and the cursor of the page after.
+/// The songs to send from `listing`, past `skip`, and the place of the page after.
 pub fn cut(
     listing: &Listing,
     account: u64,
     path: &str,
     skip: usize,
-) -> (Vec<String>, Option<String>, bool) {
+) -> (Vec<String>, Option<Cursor>, bool) {
     let songs: Vec<String> = listing
         .tracks
         .iter()
@@ -177,12 +158,15 @@ pub fn cut(
             path: path.clone(),
         })
     };
-    (
-        songs,
-        next.map(|cursor| cursor.encode())
-            .filter(|raw| is_cursor(raw)),
-        listing.unreachable,
-    )
+    (songs, next, listing.unreachable)
+}
+
+/// Whether `handle` has the form of one this add-on hands out, so nothing else is looked up.
+pub fn is_handle(handle: &str) -> bool {
+    handle.len() == 32
+        && handle
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 #[cfg(test)]
@@ -246,9 +230,11 @@ mod tests {
         for bad in [
             "https://evil.test/x",
             "hm:///evil.test/x",
-            "hm://a/../b",
-            "hm://a@b/c",
-            "hm://a/\"b",
+            "hm://context-resolve/v1/a/../b",
+            "hm://context-resolve/v1/a@b/c",
+            "hm://context-resolve/v1/a/\"b",
+            "hm://playlist/v2/user/nate/rootlist",
+            "hm://context-resolve/v2/x",
         ] {
             let body = answer(
                 &[song(1)],
@@ -271,25 +257,23 @@ mod tests {
         let first = "/context-resolve/v1/spotify:user:nate:collection";
         let (page, next, _) = cut(&listing, 7, first, 0);
         assert_eq!(page, songs[..30]);
-        let next = Cursor::decode(&next.unwrap()).unwrap();
         assert_eq!(
             next,
-            Cursor {
+            Some(Cursor {
                 account: 7,
                 skip: 30,
                 path: first.into()
-            }
+            })
         );
         let (page, next, _) = cut(&listing, 7, first, 60);
         assert_eq!(page, songs[60..]);
-        let next = Cursor::decode(&next.unwrap()).unwrap();
         assert_eq!(
             next,
-            Cursor {
+            Some(Cursor {
                 account: 7,
                 skip: 0,
                 path: "/context-resolve/v1/p/2".into()
-            }
+            })
         );
         // The last page of the last answer has no next.
         let end = parse(&answer(&songs[..3], "")).unwrap();
@@ -297,24 +281,48 @@ mod tests {
     }
 
     #[test]
-    fn a_cursor_names_a_place_on_the_service_only() {
-        let good = Cursor {
-            account: 2,
+    fn only_a_handle_leaves_the_add_on_and_it_works_once_for_its_own_sign_in() {
+        use crate::memory::Memory;
+        let memory = Memory::default();
+        let place = |account| Cursor {
+            account,
             skip: 30,
-            path: "/context-resolve/v1/x".into(),
+            path: first_path("nate").unwrap(),
         };
-        assert_eq!(Cursor::decode(&good.encode()), Some(good));
+        let handle = memory.hand_out(place(memory.account())).unwrap();
+        assert!(is_handle(&handle) && is_cursor(&handle));
+        assert!(
+            !handle.contains("nate"),
+            "no account name in what Banana gets"
+        );
+        assert_eq!(memory.take_cursor(&handle), Some(place(0)));
+        assert_eq!(memory.take_cursor(&handle), None, "once");
+        let other = memory.hand_out(place(0)).unwrap();
+        assert_ne!(other, handle);
+        assert_eq!(
+            memory.take_cursor(&format!("{}0", &other[..31])),
+            None,
+            "a changed handle names nothing"
+        );
+        memory.sign_out();
+        assert_eq!(
+            memory.take_cursor(&other),
+            None,
+            "nor one from before a sign-out"
+        );
+        assert_eq!(
+            memory.hand_out(place(0)),
+            None,
+            "nor is one made for the old account"
+        );
         for bad in [
             "",
-            "2.30",
-            "x.30./a",
-            "2.x./a",
-            "2.30.//evil.test",
-            "2.30.https://evil.test",
-            "2.30./a/../b",
-            "2.99999./a",
+            "nate",
+            "0.30./context-resolve/v1/x",
+            &"g".repeat(32),
+            &"a".repeat(31),
         ] {
-            assert_eq!(Cursor::decode(bad), None, "{bad}");
+            assert!(!is_handle(bad), "{bad}");
         }
     }
 }
