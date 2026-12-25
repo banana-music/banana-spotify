@@ -5,7 +5,7 @@
 
 use crate::memory::Page;
 use crate::protocol::{
-    Artist, MAX_APPEARS_ON, MAX_COLLECTIONS, MAX_TRACKS, Release, ReleaseKind, Track,
+    Artist, MAX_APPEARS_ON, MAX_COLLECTIONS, MAX_TRACKS, Release, ReleaseKind, Track, clean_isrc,
 };
 use crate::spotify::{
     Access, SpotifyFailure, base62_of, clean_text, joined_credits, sanitize_duration,
@@ -320,6 +320,12 @@ fn track(uri: &str, found: &metadata::Track, on: Option<&Release>) -> Option<Tra
         artwork_url: album
             .and_then(|album| picture(&album.cover_group.image, &album.cover, &MIDDLE_FIRST)),
         artists,
+        // Read with the rest of the song: no request of its own.
+        isrc: found
+            .external_id
+            .iter()
+            .find(|external| external.type_().eq_ignore_ascii_case("isrc"))
+            .and_then(|external| clean_isrc(external.id())),
     })
 }
 
@@ -627,6 +633,34 @@ pub(crate) mod tests {
 
     fn outline_of(uri: &str, body: &[u8], country: &str) -> Result<Outline, SpotifyFailure> {
         outline(uri, &Answers::parse(body).unwrap(), &access(country))
+    }
+
+    #[test]
+    fn a_song_carries_its_isrc_from_the_metadata_in_its_one_form() {
+        let mut found = song("Night Drive");
+        found.external_id = vec![
+            metadata::ExternalId {
+                type_: Some("upc".into()),
+                id: Some("012345678905".into()),
+                ..Default::default()
+            },
+            metadata::ExternalId {
+                type_: Some("isrc".into()),
+                id: Some("us-rc1-17-00001".into()),
+                ..Default::default()
+            },
+        ];
+        let uri = "spotify:track:4cOdK2wGLETKBW3PvgPWqT";
+        assert_eq!(
+            track(uri, &found, None).unwrap().isrc.as_deref(),
+            Some("USRC11700001")
+        );
+        found.external_id[1].id = Some("not a code".into());
+        assert_eq!(
+            track(uri, &found, None).unwrap().isrc,
+            None,
+            "the song stays, without it"
+        );
     }
 
     #[test]

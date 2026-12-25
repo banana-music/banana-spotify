@@ -994,6 +994,7 @@ fn map_api_track(item: ApiTrack) -> Option<Track> {
         permalink: Some(format!("https://open.spotify.com/track/{raw_id}")),
         artwork_url,
         artists,
+        isrc: None,
     })
 }
 
@@ -2212,6 +2213,7 @@ mod tests {
         assert_eq!(
             tracks[0],
             Track {
+                isrc: None,
                 id: "spotify:track:4cOdK2wGLETKBW3PvgPWqT".into(),
                 title: "Never Gonna Give You Up".into(),
                 artist: "Rick Astley, Extra".into(),

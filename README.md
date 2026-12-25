@@ -66,7 +66,7 @@ All six are undocumented and can change without notice, except the Web API searc
 
 After a 429 the add-on sends nothing more to that service until the time Spotify named, or for 30 seconds. It keeps the last 32 pages in memory for 10 minutes and writes none of them to disk. Signing out empties them.
 
-`BANANA_ADDON_FEATURES` tells the add-on which optional fields this Banana reads. Without it, credited artists, release dates, the albums of others, the wide picture and the reason a play failed are left out.
+`BANANA_ADDON_FEATURES` tells the add-on which optional fields this Banana reads. Without it, credited artists, release dates, the albums of others, the wide picture, the reason a play failed and the ISRCs of songs are left out. A song has its ISRC only where the add-on reads the metadata service anyway (links, pages, liked songs and playlists), never from a search.
 
 Results map to Banana's `Track` contract: tracks without a valid 22-character base62 id, title, or artist are dropped, control characters are stripped, artwork is restricted to `https://i.scdn.co/image/<40 hex digits>`, the one form Banana downloads, duplicates are removed by id, and answers are capped at 50 tracks.
 
