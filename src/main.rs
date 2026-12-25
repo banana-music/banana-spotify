@@ -8,8 +8,8 @@ use banana_spotify::memory::Page;
 use banana_spotify::playback::{Events, Playback};
 use banana_spotify::protocol::{
     AccountAction, AccountNeed, AddonMessage, CAPABILITIES, ErrorCode, Features, FrameError,
-    FrameReader, HostMessage, LibraryList, MAX_TO_ADDON, PROTOCOL, decode_host, encode_frame,
-    write_frame,
+    FrameReader, HomeShelf, HostMessage, LibraryList, MAX_TO_ADDON, PROTOCOL, decode_host,
+    encode_frame, write_frame,
 };
 use banana_spotify::spotify::{
     AccountView, Lookups, SpotifyFailure, SpotifyRuntime, is_page_uri, parse_track_id,
@@ -157,6 +157,18 @@ fn serve(
             HostMessage::Library { id, .. } => {
                 send(&error_reply(id, SpotifyFailure::unsupported()))?;
             }
+            HostMessage::Home {
+                id,
+                shelf: HomeShelf::Recent,
+            } => hand_over(Work::Recent { id })?,
+            HostMessage::Home {
+                id,
+                shelf: HomeShelf::Top,
+            } => hand_over(Work::Top { id })?,
+            // Spotify's trending songs and picks for everyone are not read.
+            HostMessage::Home { id, .. } => {
+                send(&error_reply(id, SpotifyFailure::unsupported()))?;
+            }
             HostMessage::Play {
                 id,
                 track,
@@ -195,6 +207,14 @@ enum Work {
     Page {
         id: u32,
         uri: String,
+    },
+    /// Recently played for Banana's Home.
+    Recent {
+        id: u32,
+    },
+    /// Most played for Banana's Home.
+    Top {
+        id: u32,
     },
     /// A page of liked songs.
     Likes {
@@ -308,6 +328,21 @@ fn work(
                     incomplete,
                 })
             }),
+            // Nobody's listening to read: as for Home's other account shelves, it simply fails.
+            Work::Recent { id } | Work::Top { id } if !runtime.account_status().0 => {
+                Some(error_reply(id, SpotifyFailure::failed()))
+            }
+            Work::Recent { id } => aside(id, runtime.lookups(), move |lookups| {
+                let (tracks, rows) = lookups.recent()?;
+                Ok(AddonMessage::Home { id, tracks, rows })
+            }),
+            Work::Top { id } => aside(id, runtime.lookups(), move |lookups| {
+                Ok(AddonMessage::Home {
+                    id,
+                    tracks: lookups.top()?,
+                    rows: Vec::new(),
+                })
+            }),
             Work::Playlist { id, uri } => aside(id, runtime.lookups(), move |lookups| {
                 let (collection, tracks) = lookups.playlist(&uri)?;
                 Ok(AddonMessage::Collection {
@@ -418,6 +453,8 @@ fn next_index(queue: &VecDeque<Work>) -> usize {
                 | Work::Playlists { .. }
                 | Work::Playlist { .. }
                 | Work::PlaylistTracks { .. }
+                | Work::Recent { .. }
+                | Work::Top { .. }
         )
     });
     match first_that_is_not_a_lookup {
@@ -511,6 +548,8 @@ mod tests {
             | Work::Playlists { id, .. }
             | Work::Playlist { id, .. }
             | Work::PlaylistTracks { id, .. }
+            | Work::Recent { id }
+            | Work::Top { id }
             | Work::Play { id } => *id,
         }
     }

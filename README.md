@@ -44,7 +44,7 @@ To remove it, press Uninstall and then Confirm uninstall on the same card. That 
 
 ## For developers
 
-`addon.json` declares `["search", "resolve", "browse", "browseTracks", "account", "play", "library"]`. Of the `library` lists it answers `likes` and `playlists`, and `unsupported` for the others. `artistTracks` is answered for a `spotify:playlist:<id>` only. The wire messages are described in Banana's `docs/addons.md`.
+`addon.json` declares `["search", "resolve", "browse", "browseTracks", "account", "play", "library", "home"]`. Of the `library` lists it answers `likes` and `playlists`, and `unsupported` for the others. Of the `home` shelves it answers `recent` (the songs the account played lately, and a row of the albums and playlists they were played from) and `top` (its most played songs), read through the Web API with the sign-in's own token; a refused right (401, 403) is answered `unsupported`, a wait `rateLimited`, and the others `unsupported`. A build with the `home-check` feature, for test copies only, writes one line per such call, and per read of the playlist service, to `home-check.log` in its own folder: the time, the call (`recent`, `top`, `rootlist` or `playlist`), the status and one fixed word (the reason, or for the playlist service whether the answer was `protobuf`, `json`, `empty` or `other`), and no token, account, id or name. `artistTracks` is answered for a `spotify:playlist:<id>` only. The wire messages are described in Banana's `docs/addons.md`.
 
 ## Current status
 
