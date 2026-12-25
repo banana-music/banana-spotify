@@ -9,8 +9,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 const MAX_PAGES: usize = 32;
-/// The most cursors handed out and still known. Banana asks for one list page at a time.
-const MAX_CURSORS: usize = 64;
+/// The most cursors handed out and still known. A Play on a whole playlist or on Liked songs reads up to 40 pages one
+/// after another, so a list the listener comes back to after a few of those still has its place. Each is a short path
+/// and a number.
+pub const MAX_CURSORS: usize = 1024;
 const PAGE_LIFE: Duration = Duration::from_secs(10 * 60);
 /// How long to be quiet after a 429 that names no time.
 const DEFAULT_QUIET: Duration = Duration::from_secs(30);

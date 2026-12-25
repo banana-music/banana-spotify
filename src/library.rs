@@ -306,7 +306,12 @@ mod tests {
             "a changed handle names nothing"
         );
         let oldest = memory.hand_out(place(0)).unwrap();
-        for _ in 0..64 {
+        // Five whole playlists of 40 pages each read meanwhile: the place is still known.
+        for _ in 0..200 {
+            memory.hand_out(place(0)).unwrap();
+        }
+        assert_eq!(memory.cursor(&oldest), Some(place(0)), "after a few Plays");
+        for _ in 200..crate::memory::MAX_CURSORS {
             memory.hand_out(place(0)).unwrap();
         }
         assert_eq!(memory.cursor(&oldest), None, "pushed out by newer ones");
