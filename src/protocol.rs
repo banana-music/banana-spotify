@@ -56,6 +56,8 @@ pub struct Features {
     pub output_reason: bool,
     /// `isrc` on a track: Listen together finds the same recording on another service by it.
     pub isrc: bool,
+    /// `coverOnly` on this add-on's `hello`, and with it on a `collection` request for a picture alone.
+    pub cover_only: bool,
 }
 
 impl Features {
@@ -73,7 +75,14 @@ impl Features {
             artist_banner: has("artistBanner"),
             output_reason: has("outputReason"),
             isrc: has("isrc"),
+            cover_only: has("coverOnly"),
         }
+    }
+
+    /// Whether a `collection` request with this `coverOnly` is for a page the user opened. A Banana without the word reads
+    /// pictures with the same request as pages, so there none counts as opened.
+    pub fn is_opened(self, cover_only: bool) -> bool {
+        self.cover_only && !cover_only
     }
 }
 
@@ -99,6 +108,10 @@ pub fn is_user_code(code: &str) -> bool {
         && code
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b' ')
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// Banana to the add-on.
@@ -128,11 +141,14 @@ pub enum HostMessage {
         #[serde(rename = "ref")]
         target: String,
     },
-    /// An album's or a playlist's page. The reference is `spotify:album:<id>` or `spotify:playlist:<id>`.
+    /// An album's or a playlist's page. The reference is `spotify:album:<id>` or `spotify:playlist:<id>`. With `cover_only`
+    /// Banana wants its picture alone and nobody opened it. An older Banana never says so: see [`Features::is_opened`].
     Collection {
         id: u32,
         #[serde(rename = "ref")]
         target: String,
+        #[serde(default)]
+        cover_only: bool,
     },
     /// One page of the songs of a page, a playlist's here. `cursor` is the `next` of the page before.
     ArtistTracks {
@@ -345,6 +361,9 @@ pub enum AddonMessage {
         capabilities: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
+        /// Asks Banana for `coverOnly` on its `collection` requests. Needs `cover_only` in [`Features`].
+        #[serde(default, skip_serializing_if = "is_false")]
+        cover_only: bool,
     },
     Results {
         id: u32,
@@ -444,6 +463,9 @@ fn tracks_fit(tracks: &[Track]) -> bool {
 impl AddonMessage {
     /// The same message without the optional fields this Banana does not read.
     pub fn for_features(mut self, features: Features) -> Self {
+        if let Self::Hello { cover_only, .. } = &mut self {
+            *cover_only &= features.cover_only;
+        }
         if let Self::Playback { reason, .. } = &mut self {
             *reason = reason.filter(|reason| reason.known_to(features));
         }
@@ -496,6 +518,7 @@ impl AddonMessage {
                 protocol,
                 capabilities,
                 name,
+                ..
             } => {
                 *protocol == PROTOCOL
                     && capabilities.len() <= 8
@@ -583,6 +606,9 @@ pub fn decode_host(body: &[u8]) -> Result<HostMessage, FrameError> {
         Some("hello") => &["type", "protocol", "banana"],
         Some("search") => &["type", "id", "query"],
         Some("resolve") => &["type", "id", "url"],
+        Some("collection") if object.contains_key("coverOnly") => {
+            &["type", "id", "ref", "coverOnly"]
+        }
         Some("artist" | "collection") => &["type", "id", "ref"],
         Some("account") => &["type", "id", "action"],
         Some("artistTracks") if object.contains_key("cursor") => &["type", "id", "ref", "cursor"],
@@ -714,11 +740,44 @@ mod tests {
     }
 
     #[test]
+    fn only_a_banana_that_marks_its_cover_reads_is_told_and_believed() {
+        let hello = AddonMessage::Hello {
+            protocol: PROTOCOL,
+            capabilities: vec!["browse".into()],
+            name: None,
+            cover_only: true,
+        };
+        let sent = |words| {
+            let frame = encode_frame(&hello.clone().for_features(Features::parse(words)));
+            String::from_utf8(frame.unwrap()[4..].to_vec()).unwrap()
+        };
+        assert_eq!(
+            sent("artists coverOnly"),
+            r#"{"type":"hello","protocol":1,"capabilities":["browse"],"coverOnly":true}"#
+        );
+        // A Banana that does not know the field would stop the add-on for it.
+        for older in ["", "artists releaseDate outputReason"] {
+            assert_eq!(
+                sent(older),
+                r#"{"type":"hello","protocol":1,"capabilities":["browse"]}"#
+            );
+            assert!(
+                !Features::parse(older).is_opened(false),
+                "it may be a cover"
+            );
+        }
+        let marks = Features::parse("coverOnly");
+        assert!(marks.is_opened(false));
+        assert!(!marks.is_opened(true));
+    }
+
+    #[test]
     fn addon_hello_and_account_golden_frames_match_host_contract() {
         let hello = AddonMessage::Hello {
             protocol: PROTOCOL,
             capabilities: vec!["account".into()],
             name: Some("Spotify (unofficial)".into()),
+            cover_only: false,
         };
         let expected = r#"{"type":"hello","protocol":1,"capabilities":["account"],"name":"Spotify (unofficial)"}"#;
         assert_eq!(encode_frame(&hello).unwrap(), framed(expected));
@@ -899,7 +958,17 @@ mod tests {
             decode_host(br#"{"type":"collection","id":6,"ref":"x"}"#).unwrap(),
             HostMessage::Collection {
                 id: 6,
-                target: "x".into()
+                target: "x".into(),
+                cover_only: false,
+            },
+            "from a Banana that does not know the field"
+        );
+        assert_eq!(
+            decode_host(br#"{"type":"collection","id":6,"ref":"x","coverOnly":true}"#).unwrap(),
+            HostMessage::Collection {
+                id: 6,
+                target: "x".into(),
+                cover_only: true,
             }
         );
         assert!(decode_host(br#"{"type":"artist","id":5,"ref":"x","more":1}"#).is_err());

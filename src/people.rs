@@ -26,12 +26,17 @@ struct Profile {
     name: Option<String>,
 }
 
+/// Whether `username` looks made up by Spotify: a long one, or one of digits alone.
+fn is_made_up(username: &str) -> bool {
+    username.len() >= MADE_UP_LEN || username.bytes().all(|b| b.is_ascii_digit())
+}
+
 /// The name in the answer of `profile_path(username)`. None when there is none, also when it only repeats a username that
 /// Spotify made up.
 pub fn parse(username: &str, body: &[u8]) -> Option<String> {
     let profile: Profile = serde_json::from_slice(body).ok()?;
     let name = sanitize_display(&profile.name?)?;
-    (name != username || username.len() < MADE_UP_LEN).then_some(name)
+    (name != username || !is_made_up(username)).then_some(name)
 }
 
 /// Whether the profile of `owner` says more than the add-on knows.
@@ -80,6 +85,16 @@ mod tests {
             assert_eq!(name(nothing), None, "{nothing}");
         }
         assert_eq!(name(&format!(r#"{{"name":"{CODE}"}}"#)), None);
+        assert_eq!(
+            parse("11234567890", br#"{"name":"11234567890"}"#),
+            None,
+            "a short code of digits alone"
+        );
+        assert_eq!(
+            parse("11234567890", br#"{"name":"1999"}"#).as_deref(),
+            Some("1999"),
+            "a name of digits that is not the code"
+        );
         assert_eq!(
             parse("nate", br#"{"name":"nate"}"#).as_deref(),
             Some("nate"),

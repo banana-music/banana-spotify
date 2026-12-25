@@ -9,8 +9,14 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 const HELLO_REPLY: &str = r#"{"type":"hello","protocol":1,"capabilities":["search","resolve","browse","browseTracks","account","play","library"],"name":"Spotify (unofficial)"}"#;
 
 fn start(data_dir: &Path) -> Child {
+    start_for(data_dir, "")
+}
+
+/// Starts the add-on for a Banana that names `features`.
+fn start_for(data_dir: &Path, features: &str) -> Child {
     Command::new(env!("CARGO_BIN_EXE_banana-spotify"))
         .env("BANANA_ADDON_DATA", data_dir)
+        .env("BANANA_ADDON_FEATURES", features)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -39,6 +45,41 @@ fn rest(stdout: &mut ChildStdout) -> Vec<u8> {
     let mut bytes = Vec::new();
     stdout.read_to_end(&mut bytes).unwrap();
     bytes
+}
+
+/// A Banana that marks its cover reads is told that the add-on reads the mark; an older one gets the `hello` it knows, and its
+/// requests without the mark are taken as before.
+#[test]
+fn cover_reads_are_understood_from_a_new_and_an_old_banana() {
+    let dir = std::env::temp_dir().join(format!("banana-spotify-cover-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let marked = HELLO_REPLY.replace("\"}", "\",\"coverOnly\":true}");
+    let request = r#"{"type":"collection","id":1,"ref":"spotify:playlist:4aawyAB9vmqN3uQ7FjRGTy"}"#;
+    let cover = request.replace("}", ",\"coverOnly\":true}");
+    for (features, hello, requests) in [
+        ("artists coverOnly", marked.as_str(), vec![request, &cover]),
+        ("artists", HELLO_REPLY, vec![request]),
+    ] {
+        let mut child = start_for(&dir, features);
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        send(
+            &mut stdin,
+            r#"{"type":"hello","protocol":1,"banana":"0.1.0"}"#,
+        );
+        assert_eq!(recv(&mut stdout), hello);
+        for request in requests {
+            send(&mut stdin, request);
+            assert_eq!(
+                recv(&mut stdout),
+                r#"{"type":"error","id":1,"code":"signedOut"}"#
+            );
+        }
+        send(&mut stdin, r#"{"type":"shutdown"}"#);
+        assert!(child.wait().unwrap().success());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
