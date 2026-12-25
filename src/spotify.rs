@@ -1059,7 +1059,13 @@ async fn connect(
     tokio::time::timeout(SESSION_TIMEOUT, session.connect(credentials, store))
         .await
         .map_err(|_| SpotifyFailure::offline())?
-        .map_err(|error| SpotifyFailure::from_librespot(&error))?;
+        .map_err(|error| {
+            if sign_in_refused(&error) {
+                SpotifyFailure::signed_out()
+            } else {
+                SpotifyFailure::from_librespot(&error)
+            }
+        })?;
     let known = async {
         while !free_account::seen() && session.get_user_attribute("type").is_none() {
             tokio::time::sleep(ACCOUNT_KIND_CHECK).await;
@@ -1071,6 +1077,19 @@ async fn connect(
         return Err(SpotifyFailure::failed());
     }
     Ok(())
+}
+
+/// The reasons a login names when Spotify no longer takes the sign-in itself: it was revoked, or the password changed.
+const REFUSED_SIGN_IN: [&str; 2] = ["Bad credentials", "Could not validate credentials"];
+
+/// Whether Spotify refused the sign-in itself. librespot reports a refused login as `PermissionDenied` with its reason in
+/// the text, because its own error type is private. Other refusals, such as another access point or a travel restriction,
+/// say nothing about the sign-in, so they keep it.
+fn sign_in_refused(error: &LibrespotError) -> bool {
+    error.kind == ErrorKind::PermissionDenied && {
+        let reason = error.error.to_string();
+        REFUSED_SIGN_IN.iter().any(|end| reason.ends_with(end))
+    }
 }
 
 /// A sign-in the user has not finished yet. The task ends with a connected session, or without one.
@@ -1258,10 +1277,16 @@ impl SpotifyRuntime {
             return Ok(now);
         }
         if self.account.load_credentials().is_some() {
-            let session = self.connected_session()?;
-            return Ok(AccountView::signed_in(sanitize_display(
-                &session.username(),
-            )));
+            match self.connected_session() {
+                Ok(session) => {
+                    return Ok(AccountView::signed_in(sanitize_display(
+                        &session.username(),
+                    )));
+                }
+                // Spotify refused the stored sign-in, which is forgotten now: a new one starts below.
+                Err(failure) if failure.code == ErrorCode::SignedOut => {}
+                Err(failure) => return Err(failure),
+            }
         }
         let cache = self.cache()?;
         let config = self.session_config()?;
@@ -1393,10 +1418,11 @@ impl SpotifyRuntime {
         {
             return Ok(session.clone());
         }
+        // Nobody is signed in: that is what Banana is told, so it can offer a sign-in.
         let credentials = self
             .account
             .load_credentials()
-            .ok_or_else(SpotifyFailure::failed)?;
+            .ok_or_else(SpotifyFailure::signed_out)?;
         let cache = self.cache()?;
         let config = self.session_config()?;
         // `Session::new` needs the runtime to be current.
@@ -1408,9 +1434,19 @@ impl SpotifyRuntime {
         if self.drop_free_account() {
             return Err(SpotifyFailure::failed());
         }
-        connected?;
+        connected.map_err(|failure| self.reconnect_failed(failure))?;
         self.replace_session(session.clone());
         Ok(session)
+    }
+
+    /// What a failed reconnect from the stored sign-in gives. When Spotify refused the sign-in itself, it is forgotten, so
+    /// the account shows signed out and a new sign-in can start. Any other failure keeps it for the next try.
+    fn reconnect_failed(&mut self, failure: SpotifyFailure) -> SpotifyFailure {
+        // When the file cannot be removed now, the next reconnect is refused again and tries again.
+        if failure.code == ErrorCode::SignedOut && self.sign_out().is_err() {
+            return SpotifyFailure::failed();
+        }
+        failure
     }
 }
 
@@ -1761,6 +1797,61 @@ mod tests {
     #[test]
     fn rodio_audio_backend_is_registered() {
         assert!(audio_backend_available());
+    }
+
+    #[test]
+    fn only_a_login_spotify_refused_for_its_sign_in_counts_as_signed_out() {
+        let login = |reason: &str| io::Error::other(format!("Login failed with reason: {reason}"));
+        for refused in ["Bad credentials", "Could not validate credentials"] {
+            assert!(sign_in_refused(&LibrespotError::permission_denied(login(
+                refused
+            ))));
+        }
+        for kept in [
+            "Try another access point",
+            "Travel restriction",
+            "Premium account required",
+        ] {
+            assert!(
+                !sign_in_refused(&LibrespotError::permission_denied(login(kept))),
+                "{kept}"
+            );
+        }
+        assert!(!sign_in_refused(&LibrespotError::unavailable(login(
+            "Bad credentials"
+        ))));
+    }
+
+    #[test]
+    fn a_stored_sign_in_spotify_refused_is_forgotten_and_shows_signed_out() {
+        let dir =
+            std::env::temp_dir().join(format!("banana-spotify-refused-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let paths = AddonPaths::new(dir.clone()).unwrap();
+        // Made up here, never a real sign-in.
+        let made_up = Credentials::with_password("nate", "made-up");
+        paths.librespot_cache().unwrap().save_credentials(&made_up);
+        let mut runtime =
+            SpotifyRuntime::with_account_store(AccountStore::with_paths(paths.clone())).unwrap();
+        assert!(runtime.account_status().0);
+        // Offline or a slow access point: the sign-in stays for the next try.
+        assert_eq!(
+            runtime.reconnect_failed(SpotifyFailure::offline()),
+            SpotifyFailure::offline()
+        );
+        assert!(runtime.account_status().0);
+        assert!(paths.credentials_file().is_file());
+        // Refused: it is forgotten, and Banana is told the account is signed out.
+        assert_eq!(
+            runtime.reconnect_failed(SpotifyFailure::signed_out()),
+            SpotifyFailure::signed_out()
+        );
+        assert_eq!(runtime.account_status(), (false, None));
+        assert!(!paths.credentials_file().exists());
+        // With nobody signed in, every request says so, not just that it failed.
+        let nobody = runtime.lookups().map(|_| ()).unwrap_err();
+        assert_eq!(nobody, SpotifyFailure::signed_out());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
