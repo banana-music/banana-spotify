@@ -347,8 +347,10 @@ mod tests {
         assert_eq!(memory.cursor(&handle), Some(place(0)), "again");
         let other = memory.hand_out(place(0)).unwrap();
         assert_ne!(other, handle);
+        // Its last digit changed: to `1` when it already ends in `0`, so the handle really is another one.
+        let last = if other.ends_with('0') { '1' } else { '0' };
         assert_eq!(
-            memory.cursor(&format!("{}0", &other[..31])),
+            memory.cursor(&format!("{}{last}", &other[..31])),
             None,
             "a changed handle names nothing"
         );
