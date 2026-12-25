@@ -23,6 +23,8 @@ pub enum Service {
     Search,
     Metadata,
     WebApi,
+    /// The wide picture of an artist's page, on the service that searches. A limit there must not stop the search.
+    Banner,
 }
 
 /// A loaded page.
@@ -44,7 +46,7 @@ struct Inner {
     account: u64,
     /// The pages by reference, the one used last at the end.
     pages: VecDeque<(String, Instant, Page)>,
-    quiet_until: [Option<Instant>; 3],
+    quiet_until: [Option<Instant>; 4],
     refused_until: Option<Instant>,
     /// The places in lists that Banana holds a handle to, the newest at the end. Only the handle leaves the add-on.
     cursors: VecDeque<(String, Cursor)>,
@@ -199,6 +201,7 @@ mod tests {
                 name: name.into(),
                 permalink: String::new(),
                 avatar_url: None,
+                banner_url: None,
             },
             tracks: Vec::new(),
             releases: Vec::new(),
