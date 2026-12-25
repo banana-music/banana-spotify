@@ -556,19 +556,16 @@ impl<H: SpotifyHttp> SpotifyClient<H> {
         }
     }
 
+    /// The song a Spotify link names, from the metadata service, like liked songs. The Web API answers this session's
+    /// token with 429 from the first request. A song that did not come, or that cannot play in the listener's country,
+    /// is `notFound`.
     pub fn resolve(&self, input: &str, access: &Access) -> Result<Vec<Track>, SpotifyFailure> {
         let track_id = parse_track_id(input).ok_or_else(SpotifyFailure::unsupported)?;
-        let url = format!("https://api.spotify.com/v1/tracks/{track_id}");
-        let response = self.ask(Service::WebApi, &json_get(url), access)?;
-        match response.status {
-            200 => {
-                let track =
-                    parse_track_response(&response.body)?.ok_or_else(SpotifyFailure::not_found)?;
-                Ok(vec![track])
-            }
-            404 => Err(SpotifyFailure::not_found()),
-            _ => Err(SpotifyFailure::failed()),
+        let songs = self.songs(&[format!("spotify:track:{track_id}")], access)?;
+        if songs.is_empty() {
+            return Err(SpotifyFailure::not_found());
         }
+        Ok(songs)
     }
 
     /// The page of `spotify:artist:<id>` or `spotify:album:<id>`: one request for the page itself, and one for all its
@@ -615,17 +612,16 @@ impl<H: SpotifyHttp> SpotifyClient<H> {
                 (place.path, place.skip)
             }
         };
-        let url = Url::parse(&access.base_url)
-            .and_then(|base| base.join(&path))
-            .map_err(|_| SpotifyFailure::failed())?;
-        let response = self.ask(Service::Metadata, &json_get(url.into()), access)?;
-        let listing = match response.status {
-            200 => library::parse(&response.body)?,
-            // An account that never liked a song may have no list at all.
-            404 => library::Listing::default(),
-            // The session may play but not read the account's library.
-            401 | 403 => return Err(SpotifyFailure::unsupported()),
-            _ => return Err(SpotifyFailure::failed()),
+        // The first page reads the list again; the pages after it come from the answer kept then, while it is young.
+        let kept = cursor.and_then(|_| self.memory.kept_likes(&path, Instant::now()));
+        let listing = match kept {
+            Some(listing) => listing,
+            None => {
+                let listing = Arc::new(self.likes_answer(&path, cursor.is_none(), access)?);
+                self.memory
+                    .keep_likes(account, &path, Arc::clone(&listing), Instant::now());
+                listing
+            }
         };
         let (uris, next, unreachable) = library::cut(&listing, account, &path, skip);
         // The place stays here; Banana gets a handle for it. Without one the list cannot go on, and says so.
@@ -640,6 +636,32 @@ impl<H: SpotifyHttp> SpotifyClient<H> {
             pages::liked(&uris, &self.metadata(&uris, access)?, access)
         };
         Ok((tracks, next, unreachable))
+    }
+
+    /// One answer of the account's liked songs, at `path`.
+    fn likes_answer(
+        &self,
+        path: &str,
+        first: bool,
+        access: &Access,
+    ) -> Result<library::Listing, SpotifyFailure> {
+        let url = Url::parse(&access.base_url)
+            .and_then(|base| base.join(path))
+            .map_err(|_| SpotifyFailure::failed())?;
+        let response = self.ask(Service::Metadata, &json_get(url.into()), access)?;
+        match response.status {
+            200 => library::parse(&response.body),
+            // An account that never liked a song may have no list at all.
+            404 if first => Ok(library::Listing::default()),
+            // A next answer that is gone: the list ends here, and says it is not whole.
+            404 => Ok(library::Listing {
+                unreachable: true,
+                ..library::Listing::default()
+            }),
+            // The session may play but not read the account's library.
+            401 | 403 => Err(SpotifyFailure::unsupported()),
+            _ => Err(SpotifyFailure::failed()),
+        }
     }
 
     /// The place a handle names, when it is one of this sign-in's and `fits` its path. A handle that does not is answered
@@ -663,7 +685,13 @@ impl<H: SpotifyHttp> SpotifyClient<H> {
         let url = Url::parse(&access.base_url)
             .and_then(|base| base.join(path))
             .map_err(|_| SpotifyFailure::failed())?;
-        let response = self.ask(Service::Metadata, &json_get(url.into()), access)?;
+        // The answer is read as protobuf, so it is asked for as protobuf, as librespot asks for playlists.
+        let request = HttpRequest {
+            url: url.into(),
+            body: None,
+            content_type: PROTOBUF,
+        };
+        let response = self.ask(Service::Metadata, &request, access)?;
         match response.status {
             200 => Ok(response.body),
             404 => Err(SpotifyFailure::not_found()),
@@ -896,13 +924,6 @@ pub fn parse_search_response(body: &[u8]) -> Result<Vec<Track>, SpotifyFailure> 
     Ok(tracks)
 }
 
-/// Parses a Spotify `/v1/tracks/{id}` JSON body into a single Banana `Track`, or `Ok(None)` when
-/// required fields are missing or invalid.
-pub fn parse_track_response(body: &[u8]) -> Result<Option<Track>, SpotifyFailure> {
-    let item: ApiTrack = serde_json::from_slice(body).map_err(|_| SpotifyFailure::failed())?;
-    Ok(map_api_track(item))
-}
-
 fn map_api_track(item: ApiTrack) -> Option<Track> {
     if item.is_local {
         return None;
@@ -968,15 +989,17 @@ pub(crate) fn joined_credits<'a>(
 }
 
 /// Characters that change how text around them is shown without showing themselves: direction overrides and isolates,
-/// zero-width spaces and joiners, the soft hyphen and the byte order mark. A name anyone can write (a playlist's) must not
-/// turn the text after it around in Banana, so they are left out.
+/// zero-width spaces, the soft hyphen and the byte order mark. A name anyone can write (a playlist's) must not turn the
+/// text after it around in Banana, so they are left out. The zero-width non-joiner and joiner (U+200C, U+200D) stay: they
+/// hold joined emoji together and are part of how Persian and Indic names are spelled.
 fn is_hidden_format(c: char) -> bool {
     matches!(
         c,
         '\u{00AD}'
             | '\u{061C}'
             | '\u{180E}'
-            | '\u{200B}'..='\u{200F}'
+            | '\u{200B}'
+            | '\u{200E}'..='\u{200F}'
             | '\u{202A}'..='\u{202E}'
             | '\u{2060}'..='\u{2064}'
             | '\u{2066}'..='\u{206F}'
@@ -1077,7 +1100,13 @@ async fn connect(
     tokio::time::timeout(SESSION_TIMEOUT, session.connect(credentials, store))
         .await
         .map_err(|_| SpotifyFailure::offline())?
-        .map_err(|error| SpotifyFailure::from_librespot(&error))?;
+        .map_err(|error| {
+            if sign_in_refused(&error) {
+                SpotifyFailure::signed_out()
+            } else {
+                SpotifyFailure::from_librespot(&error)
+            }
+        })?;
     let known = async {
         while !free_account::seen() && session.get_user_attribute("type").is_none() {
             tokio::time::sleep(ACCOUNT_KIND_CHECK).await;
@@ -1091,6 +1120,13 @@ async fn connect(
     Ok(())
 }
 
+/// Whether a session that failed through the proxy is tried once more without it. Not when Spotify answered through the
+/// proxy that it doesn't take the sign-in: a network that lets nothing out past the proxy would turn that answer into
+/// "offline", and the refused sign-in would never be forgotten. And not for an account without Premium.
+fn try_without_proxy(failure: &SpotifyFailure, free_account: bool) -> bool {
+    failure.code != ErrorCode::SignedOut && !free_account
+}
+
 /// A new connected session. Many proxies pass web pages only, and music needs a connection of its own kind, so when it
 /// fails through the proxy it is tried once more without.
 async fn open_session(
@@ -1101,12 +1137,12 @@ async fn open_session(
 ) -> Result<Session, SpotifyFailure> {
     if config.proxy.is_some() {
         let session = Session::new(config.clone(), Some(cache.clone()));
-        if connect(&session, credentials.clone(), store).await.is_ok() {
+        let Err(failure) = connect(&session, credentials.clone(), store).await else {
             return Ok(session);
-        }
+        };
         session.shutdown();
-        if free_account::seen() {
-            return Err(SpotifyFailure::failed());
+        if !try_without_proxy(&failure, free_account::seen()) {
+            return Err(failure);
         }
     }
     let direct = SessionConfig {
@@ -1116,6 +1152,19 @@ async fn open_session(
     let session = Session::new(direct, Some(cache));
     connect(&session, credentials, store).await?;
     Ok(session)
+}
+
+/// The reasons a login names when Spotify no longer takes the sign-in itself: it was revoked, or the password changed.
+const REFUSED_SIGN_IN: [&str; 2] = ["Bad credentials", "Could not validate credentials"];
+
+/// Whether Spotify refused the sign-in itself. librespot reports a refused login as `PermissionDenied` with its reason in
+/// the text, because its own error type is private. Other refusals, such as another access point or a travel restriction,
+/// say nothing about the sign-in, so they keep it.
+fn sign_in_refused(error: &LibrespotError) -> bool {
+    error.kind == ErrorKind::PermissionDenied && {
+        let reason = error.error.to_string();
+        REFUSED_SIGN_IN.iter().any(|end| reason.ends_with(end))
+    }
 }
 
 /// A sign-in the user has not finished yet. The task ends with a connected session, or without one.
@@ -1140,7 +1189,10 @@ impl Lookups {
     }
 
     pub fn resolve(&self, url: &str) -> Result<Vec<Track>, SpotifyFailure> {
-        self.client.resolve(url, &self.access(false)?)
+        self.client
+            .memory
+            .may_ask(Service::Metadata, Instant::now())?;
+        self.client.resolve(url, &self.access(true)?)
     }
 
     pub fn page(&self, uri: &str) -> Result<Page, SpotifyFailure> {
@@ -1303,10 +1355,16 @@ impl SpotifyRuntime {
             return Ok(now);
         }
         if self.account.load_credentials().is_some() {
-            let session = self.connected_session()?;
-            return Ok(AccountView::signed_in(sanitize_display(
-                &session.username(),
-            )));
+            match self.connected_session() {
+                Ok(session) => {
+                    return Ok(AccountView::signed_in(sanitize_display(
+                        &session.username(),
+                    )));
+                }
+                // Spotify refused the stored sign-in, which is forgotten now: a new one starts below.
+                Err(failure) if failure.code == ErrorCode::SignedOut => {}
+                Err(failure) => return Err(failure),
+            }
         }
         let cache = self.cache()?;
         let config = self.session_config()?;
@@ -1436,10 +1494,11 @@ impl SpotifyRuntime {
         {
             return Ok(session.clone());
         }
+        // Nobody is signed in: that is what Banana is told, so it can offer a sign-in.
         let credentials = self
             .account
             .load_credentials()
-            .ok_or_else(SpotifyFailure::failed)?;
+            .ok_or_else(SpotifyFailure::signed_out)?;
         let cache = self.cache()?;
         let config = self.session_config()?;
         let connected = self
@@ -1448,9 +1507,19 @@ impl SpotifyRuntime {
         if self.drop_free_account() {
             return Err(SpotifyFailure::failed());
         }
-        let session = connected?;
+        let session = connected.map_err(|failure| self.reconnect_failed(failure))?;
         self.replace_session(session.clone());
         Ok(session)
+    }
+
+    /// What a failed reconnect from the stored sign-in gives. When Spotify refused the sign-in itself, it is forgotten, so
+    /// the account shows signed out and a new sign-in can start. Any other failure keeps it for the next try.
+    fn reconnect_failed(&mut self, failure: SpotifyFailure) -> SpotifyFailure {
+        // When the file cannot be removed now, the next reconnect is refused again and tries again.
+        if failure.code == ErrorCode::SignedOut && self.sign_out().is_err() {
+            return SpotifyFailure::failed();
+        }
+        failure
     }
 }
 
@@ -1566,6 +1635,15 @@ mod tests {
         let urls = client.http.urls();
         assert!(urls[0].ends_with("/playlist/v2/user/nate/rootlist?decorate=revision,attributes,length,owner,capabilities,status_code&from=0&length=30"), "{}", urls[0]);
         assert!(urls[1].ends_with("&from=30&length=30"), "{}", urls[1]);
+        // The answer is read as protobuf, so it is asked for as protobuf (Accept), never as JSON.
+        assert!(
+            client
+                .http
+                .asked
+                .borrow()
+                .iter()
+                .all(|(request, _)| request.content_type == PROTOBUF && request.body.is_none())
+        );
         // A session that may play but not read the library says so.
         let refused = client
             .playlists(None, account, "nate", &access())
@@ -1687,6 +1765,11 @@ mod tests {
             Some("Road trips")
         );
         assert_eq!(clean_text("\u{200B}\u{202E}"), None, "nothing left to show");
+        // The joiners stay: a family emoji and a Persian word with a zero-width non-joiner keep their spelling.
+        let family = "Mix \u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
+        assert_eq!(clean_text(family).as_deref(), Some(family));
+        let persian = "\u{0645}\u{06CC}\u{200C}\u{062E}\u{0648}\u{0627}\u{0647}\u{0645}";
+        assert_eq!(clean_text(persian).as_deref(), Some(persian));
         assert_eq!(clean_text("Café: été").as_deref(), Some("Café: été"));
     }
 
@@ -1721,16 +1804,14 @@ mod tests {
             .write_to_bytes()
             .unwrap();
         let http = FakeHttp::default()
-            .then(200, context.clone())
+            .then(200, context)
             .then(200, nothing.clone())
-            // Page 2: the list fails, then its details fail, then Spotify asks to wait, then it comes, twice.
+            // Page 2 comes from the list read for page 1. Its details fail twice, then Spotify asks to wait, then they
+            // come, twice.
             .with(Err(SpotifyFailure::offline()))
-            .then(200, context.clone())
             .then(500, "")
             .limited(Some("1"))
-            .then(200, context.clone())
             .then(200, nothing.clone())
-            .then(200, context)
             .then(200, nothing);
         let client = SpotifyClient::new(http);
         let account = client.memory.account();
@@ -1740,7 +1821,7 @@ mod tests {
         let code = |result: Result<_, SpotifyFailure>| result.map(|_| ()).unwrap_err().code;
         let page2 = || client.likes(Some(&handle), account, "nate", &access());
         assert_eq!(code(page2()), ErrorCode::Offline);
-        assert_eq!(code(page2()), ErrorCode::Failed, "the details failed");
+        assert_eq!(code(page2()), ErrorCode::Failed);
         assert_eq!(code(page2()), ErrorCode::RateLimited);
         // Spotify said to wait a second; the handle is still good afterwards.
         client
@@ -1756,11 +1837,79 @@ mod tests {
         assert_eq!(code(made_up), ErrorCode::NotFound);
         client.memory.sign_out();
         assert_eq!(code(page2()), ErrorCode::NotFound, "nor after a sign-out");
+        let urls = client.http.urls();
         assert_eq!(
-            client.http.urls().len(),
-            10,
-            "nothing is asked for a handle that names nothing"
+            urls.len(),
+            7,
+            "the list is read once, and nothing is asked for a handle that names nothing"
         );
+        assert!(
+            urls[1..]
+                .iter()
+                .all(|url| url.contains("/extended-metadata/"))
+        );
+    }
+
+    #[test]
+    fn liked_songs_are_downloaded_once_for_all_their_pages() {
+        use librespot_protocol::extended_metadata::{
+            BatchedEntityRequest, BatchedExtensionResponse,
+        };
+        use protobuf::Message;
+        let songs: Vec<String> = (1..=70)
+            .map(|n| format!(r#"{{"uri":"spotify:track:{n:0>22}"}}"#))
+            .collect();
+        let context = format!(
+            r#"{{"pages":[{{"tracks":[{}],"next_page_url":"hm://context-resolve/v1/p/2"}}]}}"#,
+            songs.join(",")
+        );
+        let nothing = BatchedExtensionResponse::default()
+            .write_to_bytes()
+            .unwrap();
+        let http = FakeHttp::default()
+            .then(200, context.clone())
+            .then(200, nothing.clone())
+            .then(200, nothing.clone())
+            .then(200, nothing.clone())
+            // The next answer is gone by the time it is asked for.
+            .then(404, "")
+            // Opening the list again reads it again.
+            .then(200, context)
+            .then(200, nothing);
+        let client = SpotifyClient::new(http);
+        let account = client.memory.account();
+        let likes =
+            |cursor: Option<&str>| client.likes(cursor, account, "nate", &access()).unwrap();
+        let (_, next, incomplete) = likes(None);
+        assert!(!incomplete);
+        let (_, next, _) = likes(next.as_deref());
+        let (_, next, incomplete) = likes(next.as_deref());
+        assert!(!incomplete);
+        assert!(next.is_some(), "the next answer");
+        let (songs, next, incomplete) = likes(next.as_deref());
+        assert!(songs.is_empty() && next.is_none());
+        assert!(incomplete, "a list that cannot be read to the end says so");
+        likes(None);
+        let urls = client.http.urls();
+        let collection = "/context-resolve/v1/spotify:user:nate:collection";
+        assert_eq!(urls.len(), 7, "{urls:?}");
+        assert!(urls[0].ends_with(collection), "{}", urls[0]);
+        assert!(
+            urls[1..4]
+                .iter()
+                .all(|url| url.contains("/extended-metadata/"))
+        );
+        assert!(urls[4].ends_with("/context-resolve/v1/p/2"), "{}", urls[4]);
+        assert!(urls[5].ends_with(collection), "{}", urls[5]);
+        // Thirty songs' details at a time, the last ten on their own.
+        let asked = client.http.asked.borrow();
+        let details = |i: usize| {
+            BatchedEntityRequest::parse_from_bytes(asked[i].0.body.as_ref().unwrap())
+                .unwrap()
+                .entity_request
+                .len()
+        };
+        assert_eq!((details(1), details(2), details(3)), (30, 30, 10));
     }
 
     const PATHFINDER_SONG: &str = r#"{"data":{"searchV2":{"tracksV2":{"items":[{"item":{"data":{
@@ -1820,6 +1969,74 @@ mod tests {
     #[test]
     fn rodio_audio_backend_is_registered() {
         assert!(audio_backend_available());
+    }
+
+    #[test]
+    fn only_a_login_spotify_refused_for_its_sign_in_counts_as_signed_out() {
+        let login = |reason: &str| io::Error::other(format!("Login failed with reason: {reason}"));
+        for refused in ["Bad credentials", "Could not validate credentials"] {
+            assert!(sign_in_refused(&LibrespotError::permission_denied(login(
+                refused
+            ))));
+        }
+        for kept in [
+            "Try another access point",
+            "Travel restriction",
+            "Premium account required",
+        ] {
+            assert!(
+                !sign_in_refused(&LibrespotError::permission_denied(login(kept))),
+                "{kept}"
+            );
+        }
+        assert!(!sign_in_refused(&LibrespotError::unavailable(login(
+            "Bad credentials"
+        ))));
+    }
+
+    #[test]
+    fn a_refused_sign_in_is_not_tried_again_without_the_proxy() {
+        for again in [
+            SpotifyFailure::offline(),
+            SpotifyFailure::failed(),
+            SpotifyFailure::rate_limited(None),
+        ] {
+            assert!(try_without_proxy(&again, false), "{again:?}");
+            assert!(!try_without_proxy(&again, true), "{again:?}");
+        }
+        assert!(!try_without_proxy(&SpotifyFailure::signed_out(), false));
+    }
+
+    #[test]
+    fn a_stored_sign_in_spotify_refused_is_forgotten_and_shows_signed_out() {
+        let dir =
+            std::env::temp_dir().join(format!("banana-spotify-refused-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let paths = AddonPaths::new(dir.clone()).unwrap();
+        // Made up here, never a real sign-in.
+        let made_up = Credentials::with_password("nate", "made-up");
+        paths.librespot_cache().unwrap().save_credentials(&made_up);
+        let mut runtime =
+            SpotifyRuntime::with_account_store(AccountStore::with_paths(paths.clone())).unwrap();
+        assert!(runtime.account_status().0);
+        // Offline or a slow access point: the sign-in stays for the next try.
+        assert_eq!(
+            runtime.reconnect_failed(SpotifyFailure::offline()),
+            SpotifyFailure::offline()
+        );
+        assert!(runtime.account_status().0);
+        assert!(paths.credentials_file().is_file());
+        // Refused: it is forgotten, and Banana is told the account is signed out.
+        assert_eq!(
+            runtime.reconnect_failed(SpotifyFailure::signed_out()),
+            SpotifyFailure::signed_out()
+        );
+        assert_eq!(runtime.account_status(), (false, None));
+        assert!(!paths.credentials_file().exists());
+        // With nobody signed in, every request says so, not just that it failed.
+        let nobody = runtime.lookups().map(|_| ()).unwrap_err();
+        assert_eq!(nobody, SpotifyFailure::signed_out());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1997,25 +2214,31 @@ mod tests {
     }
 
     #[test]
-    fn resolve_validates_links_and_maps_http_errors() {
-        let id = "4cOdK2wGLETKBW3PvgPWqT";
+    fn a_song_link_is_read_from_the_metadata_service_and_never_the_web_api() {
+        use crate::pages::tests::album_songs_answer;
+        use librespot_protocol::extended_metadata::BatchedExtensionResponse;
+        use protobuf::Message;
+        let id = "0000000000000000000001";
+        let nothing = BatchedExtensionResponse::default()
+            .write_to_bytes()
+            .unwrap();
         let http = FakeHttp::default()
-            .then(
-                200,
-                format!(r#"{{"id":"{id}","name":"Track","artists":[{{"name":"Artist"}}],"duration_ms":180000}}"#),
-            )
+            .then(200, album_songs_answer())
+            // The song did not come, or cannot play in the listener's country.
+            .then(200, nothing)
             .then(404, "")
             .then(500, "")
             .with(Err(SpotifyFailure::offline()));
         let client = SpotifyClient::new(http);
         let link = format!("https://open.spotify.com/track/{id}?si=xyz");
         let resolved = client.resolve(&link, &access()).unwrap();
+        assert_eq!(resolved.len(), 1);
         assert_eq!(resolved[0].id, format!("spotify:track:{id}"));
-        assert_eq!(
-            client.http.urls(),
-            [format!("https://api.spotify.com/v1/tracks/{id}")]
-        );
+        assert_eq!(resolved[0].title, "Two");
+        let urls = client.http.urls();
+        assert!(urls[0].contains("/extended-metadata/"), "{}", urls[0]);
         for expected in [
+            SpotifyFailure::not_found(),
             SpotifyFailure::not_found(),
             SpotifyFailure::failed(),
             SpotifyFailure::offline(),
@@ -2027,6 +2250,13 @@ mod tests {
             client.resolve(&playlist, &access()),
             Err(SpotifyFailure::unsupported())
         );
+        let urls = client.http.urls();
+        assert_eq!(
+            urls.len(),
+            5,
+            "nothing is asked for a link that is not a song"
+        );
+        assert!(urls.iter().all(|url| !url.contains("api.spotify.com")));
     }
 
     #[test]
@@ -2157,8 +2387,8 @@ mod tests {
             .handle()
             .block_on(async { tokio::time::sleep(Duration::from_millis(1)).await });
 
-        // Signed out there is no session to ask with.
-        assert_eq!(runtime.lookups().err(), Some(SpotifyFailure::failed()));
+        // Signed out there is no session to ask with, and Banana is told so.
+        assert_eq!(runtime.lookups().err(), Some(SpotifyFailure::signed_out()));
         assert_eq!(
             runtime.kept_page("spotify:artist:0gxyHStUsqpMadRV0Di1Qt"),
             None
