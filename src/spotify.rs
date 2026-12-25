@@ -721,7 +721,14 @@ impl<H: SpotifyHttp> SpotifyClient<H> {
             }
         };
         let from = playlists::rootlist_from(&path).ok_or_else(SpotifyFailure::failed)?;
-        let list = playlists::parse_rootlist(&self.playlist_service(&path, access)?, from)?;
+        let body = match self.playlist_service(&path, access) {
+            // An account that never made or followed a playlist may have no list at all, as for liked songs.
+            Err(failure) if cursor.is_none() && failure.code == ErrorCode::NotFound => {
+                return Ok((Vec::new(), None, false));
+            }
+            answer => answer?,
+        };
+        let list = playlists::parse_rootlist(&body, from)?;
         let mut incomplete = list.incomplete;
         let next = match list.next {
             Some(from) => {
@@ -1673,6 +1680,35 @@ mod tests {
             assert_eq!(failed.code, ErrorCode::NotFound);
         }
         assert_eq!(client.http.urls().len(), 3);
+    }
+
+    #[test]
+    fn an_account_without_playlists_has_an_empty_list_and_a_gone_next_page_still_fails() {
+        use crate::playlists::tests::{answer, meta, playlist};
+        let uris: Vec<String> = (1..=30).map(playlist).collect();
+        let metas = (1..=30)
+            .map(|n| meta(&format!("P{n}"), "nate", n, &[]))
+            .collect();
+        let http = FakeHttp::default()
+            .then(404, "")
+            .then(200, answer(&uris, metas, 45))
+            .then(404, "");
+        let client = SpotifyClient::new(http);
+        let account = client.memory.account();
+        assert_eq!(
+            client.playlists(None, account, "nate", &access()).unwrap(),
+            (Vec::new(), None, false),
+            "no list at all is an empty one"
+        );
+        let (_, next, _) = client.playlists(None, account, "nate", &access()).unwrap();
+        let gone = client
+            .playlists(Some(&next.unwrap()), account, "nate", &access())
+            .unwrap_err();
+        assert_eq!(
+            gone.code,
+            ErrorCode::NotFound,
+            "a page after the first is not an empty list"
+        );
     }
 
     #[test]
