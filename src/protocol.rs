@@ -52,6 +52,8 @@ pub struct Features {
     pub playback_reason: bool,
     /// `bannerUrl` on the artist of an `artist` answer.
     pub artist_banner: bool,
+    /// The reasons `outputBusy` and `noOutput` on a failed play, with `playback_reason`.
+    pub output_reason: bool,
 }
 
 impl Features {
@@ -67,6 +69,7 @@ impl Features {
             appears_on: has("appearsOn"),
             playback_reason: has("playbackReason"),
             artist_banner: has("artistBanner"),
+            output_reason: has("outputReason"),
         }
     }
 }
@@ -188,6 +191,20 @@ pub enum PlaybackState {
 pub enum FailReason {
     /// Spotify refused the song's key. Banana can then play the account's songs another way.
     KeyRefused,
+    /// Windows' sound output is held by another program for itself, so nothing else can play on it.
+    OutputBusy,
+    /// Windows has no sound output.
+    NoOutput,
+}
+
+impl FailReason {
+    /// Whether a Banana that reads `features` knows this reason.
+    fn known_to(self, features: Features) -> bool {
+        match self {
+            Self::KeyRefused => features.playback_reason,
+            Self::OutputBusy | Self::NoOutput => features.playback_reason && features.output_reason,
+        }
+    }
 }
 
 /// The lists Banana can ask for. This add-on has liked songs and the account's playlists.
@@ -403,10 +420,8 @@ fn tracks_fit(tracks: &[Track]) -> bool {
 impl AddonMessage {
     /// The same message without the optional fields this Banana does not read.
     pub fn for_features(mut self, features: Features) -> Self {
-        if let Self::Playback { reason, .. } = &mut self
-            && !features.playback_reason
-        {
-            *reason = None;
+        if let Self::Playback { reason, .. } = &mut self {
+            *reason = reason.filter(|reason| reason.known_to(features));
         }
         if let Self::Artist {
             artist,
@@ -756,6 +771,37 @@ mod tests {
             encode_frame(&refused.for_features(Features::parse("artists releaseDate"))).unwrap(),
             framed(r#"{"type":"playback","id":9,"state":"failed","positionMs":0}"#)
         );
+        // The output reasons go only to a Banana that names them too.
+        for (reason, word) in [
+            (FailReason::OutputBusy, "outputBusy"),
+            (FailReason::NoOutput, "noOutput"),
+        ] {
+            let failed = AddonMessage::Playback {
+                id: 9,
+                state: PlaybackState::Failed,
+                position_ms: 0,
+                duration_ms: None,
+                reason: Some(reason),
+            };
+            assert_eq!(
+                encode_frame(
+                    &failed
+                        .clone()
+                        .for_features(Features::parse("playbackReason outputReason"))
+                )
+                .unwrap(),
+                framed(&format!(
+                    r#"{{"type":"playback","id":9,"state":"failed","positionMs":0,"reason":"{word}"}}"#
+                ))
+            );
+            for older in ["playbackReason", "outputReason", ""] {
+                assert_eq!(
+                    encode_frame(&failed.clone().for_features(Features::parse(older))).unwrap(),
+                    framed(r#"{"type":"playback","id":9,"state":"failed","positionMs":0}"#),
+                    "{older}"
+                );
+            }
+        }
         let waiting = AddonMessage::Account {
             id: 2,
             signed_in: false,
