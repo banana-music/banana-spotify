@@ -21,6 +21,7 @@ An optional add-on for [Banana](https://github.com/banana-music/banana) that con
 - List your Spotify playlists, own and followed, and open one with its songs, read only. Not tried with a real account yet.
 - Sign in from Banana's Settings. Banana opens a Spotify window for the add-on it installed. For a copy you put in by hand it shows Spotify's address and a code instead, and your browser opens only when you press Open link.
 - Play music with your Premium account inside Banana, with play, pause, resume, stop, seek, and volume controls.
+- Play on the output device chosen in Banana's Settings.
 - Keep your sign-in inside the add-on's own sandboxed data folder (`BANANA_ADDON_DATA`). Signing out deletes the stored credentials and cached audio files.
 
 ## Install
@@ -35,7 +36,7 @@ To remove it, press Uninstall and then Confirm uninstall on the same card. That 
 
 - For some accounts Spotify refuses the keys that songs need, so search and pages work but nothing plays. This is [librespot issue #1649](https://github.com/librespot-org/librespot/issues/1649), on Spotify's side. This add-on can't fix it.
 - The search query, the metadata service, the liked songs list and the playlist service are undocumented, so Spotify can break them without notice.
-- The add-on plays on Windows' default sound output. When another program holds that output for itself, as some sound mixers do, or there is none, nothing plays, and Banana says why. Pick another output in Windows, then press Retry.
+- When the output device chosen in Banana is gone or another program holds it for itself, the add-on plays on Windows' default sound output. When another program holds that one for itself, as some sound mixers do, or there is none, nothing plays, and Banana says why. Pick another output in Windows, then press Retry.
 
 ## What has been tested
 
@@ -71,6 +72,8 @@ After a 429 the add-on sends nothing more to that service until the time Spotify
 Results map to Banana's `Track` contract: tracks without a valid 22-character base62 id, title, or artist are dropped, control characters are stripped, artwork is restricted to `https://i.scdn.co/image/<40 hex digits>`, the one form Banana downloads, duplicates are removed by id, and answers are capped at 50 tracks.
 
 `src/playback.rs` drives a `librespot` player with the `rodio` sink and `SoftMixer`. `playback` messages report `playing`, `paused`, `ended` or `failed` with `positionMs` once a second, and carry the id of the play they belong to. Before it makes a player, `src/output.rs` tries Windows' default output with a stream that is never started. When the output is busy (Windows says another program holds it; asked again for about a second first) or missing, the play fails with `reason` `outputBusy` or `noOutput`, for a Banana that names `playbackReason` and `outputReason`, and no player is kept, so the next play asks Windows again. Any other problem is left to the player, which tries more formats.
+
+Banana's `output` message names the device chosen in its Settings by its Windows name and its place among devices with that name. The player is made with `output::DeviceSink`, `librespot`'s `rodio` sink opened on that device, and with the default sink when the device is gone or won't take a stream. A busy device is asked again for about a second first, as the default is. A new device under a playing song makes a new player that loads the song where it was, paused or playing as it was.
 
 ## Connections
 

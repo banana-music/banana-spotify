@@ -173,6 +173,11 @@ fn serve(
             HostMessage::Stop { id } => shared(playback).stop(id),
             HostMessage::Seek { id, position_ms } => shared(playback).seek(id, position_ms),
             HostMessage::Volume { percent, .. } => shared(playback).set_volume(percent),
+            HostMessage::Output { device } => {
+                if shared(playback).set_output(device) {
+                    hand_over(Work::Output)?;
+                }
+            }
         }
     }
 }
@@ -221,6 +226,8 @@ enum Work {
     Play {
         id: u32,
     },
+    /// The play under way moves to the output Banana chose ([`Playback::move_output`]).
+    Output,
 }
 
 /// The work thread: takes the requests in the order they came, except that a play goes ahead of searches and pages that
@@ -328,6 +335,10 @@ fn work(
                     })
                 })
             }
+            Work::Output => {
+                shared(playback).move_output();
+                None
+            }
             // A play that Banana has stopped or replaced since it was asked for is not worth a connection.
             Work::Play { id } if !shared(playback).is_wanted(id) => None,
             Work::Play { id } => match runtime.connected_session() {
@@ -421,7 +432,7 @@ fn next_index(queue: &VecDeque<Work>) -> usize {
         )
     });
     match first_that_is_not_a_lookup {
-        Some(index) if matches!(queue[index], Work::Play { .. }) => index,
+        Some(index) if matches!(queue[index], Work::Play { .. } | Work::Output) => index,
         _ => 0,
     }
 }
@@ -512,6 +523,7 @@ mod tests {
             | Work::Playlist { id, .. }
             | Work::PlaylistTracks { id, .. }
             | Work::Play { id } => *id,
+            Work::Output => 0,
         }
     }
 
@@ -523,6 +535,9 @@ mod tests {
         };
         let queue = VecDeque::from([search(1), page, Work::Play { id: 3 }, search(4)]);
         assert_eq!(id_of(&queue[next_index(&queue)]), 3);
+        // So does a move of the playing song to another device.
+        let queue = VecDeque::from([search(1), Work::Output, Work::Play { id: 3 }]);
+        assert_eq!(next_index(&queue), 1);
     }
 
     #[test]

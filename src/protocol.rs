@@ -21,6 +21,10 @@ pub const MAX_QUERY_BYTES: usize = 120;
 pub const MAX_URL_BYTES: usize = 500;
 pub const MAX_USER_CODE_CHARS: usize = 32;
 pub const MAX_DURATION_MS: u32 = 24 * 60 * 60 * 1000;
+/// The longest output device name Banana may send, in characters.
+pub const MAX_DEVICE_NAME_CHARS: usize = 256;
+/// How many output devices may share one name.
+pub const MAX_NAMESAKES: u32 = 64;
 pub const CAPABILITIES: [&str; 7] = [
     "search",
     "resolve",
@@ -173,7 +177,38 @@ pub enum HostMessage {
         id: u32,
         percent: u8,
     },
+    /// Where to play: the output device chosen in Banana, or the Windows default without `device`. No answer.
+    Output {
+        #[serde(default)]
+        device: Option<OutputDevice>,
+    },
     Shutdown,
+}
+
+/// An output device as Banana names it: its Windows name, and which of the devices with that name it is, from 0 in
+/// Windows' order.
+#[derive(Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OutputDevice {
+    pub name: String,
+    pub nth: u32,
+}
+
+/// Without the name, so that it stays out of anything printed.
+impl fmt::Debug for OutputDevice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OutputDevice")
+            .field("nth", &self.nth)
+            .finish_non_exhaustive()
+    }
+}
+
+impl OutputDevice {
+    fn is_bounded(&self) -> bool {
+        !self.name.is_empty()
+            && self.name.chars().count() <= MAX_DEVICE_NAME_CHARS
+            && self.nth < MAX_NAMESAKES
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -566,13 +601,24 @@ pub fn decode_host(body: &[u8]) -> Result<HostMessage, FrameError> {
         Some("pause" | "resume" | "stop") => &["type", "id"],
         Some("seek") => &["type", "id", "positionMs"],
         Some("volume") => &["type", "id", "percent"],
+        // A device or none at all: `null` is not one of them.
+        Some("output") if object.get("device").is_some_and(|device| !device.is_null()) => {
+            &["type", "device"]
+        }
+        Some("output") => &["type"],
         Some("shutdown") => &["type"],
         _ => return Err(FrameError::Malformed),
     };
     if object.len() != expected.len() || !object.keys().all(|k| expected.contains(&k.as_str())) {
         return Err(FrameError::Malformed);
     }
-    serde_json::from_value(value).map_err(|_| FrameError::Malformed)
+    let message: HostMessage = serde_json::from_value(value).map_err(|_| FrameError::Malformed)?;
+    match &message {
+        HostMessage::Output {
+            device: Some(device),
+        } if !device.is_bounded() => Err(FrameError::Malformed),
+        _ => Ok(message),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -725,10 +771,40 @@ mod tests {
             decode_host(br#"{"type":"volume","id":9,"percent":40}"#).unwrap(),
             HostMessage::Volume { id: 9, percent: 40 }
         );
+        let device = OutputDevice {
+            name: "Made-up Speakers".into(),
+            nth: 1,
+        };
+        assert_eq!(
+            decode_host(br#"{"type":"output","device":{"name":"Made-up Speakers","nth":1}}"#)
+                .unwrap(),
+            HostMessage::Output {
+                device: Some(device.clone())
+            }
+        );
+        assert_eq!(
+            decode_host(br#"{"type":"output"}"#).unwrap(),
+            HostMessage::Output { device: None }
+        );
+        assert!(!format!("{device:?}").contains("Made-up"));
+        let longest = "x".repeat(MAX_DEVICE_NAME_CHARS);
+        let longest = format!(r#"{{"type":"output","device":{{"name":"{longest}","nth":63}}}}"#);
+        assert!(decode_host(longest.as_bytes()).is_ok());
+        let too_long = format!(
+            r#"{{"type":"output","device":{{"name":"{}","nth":0}}}}"#,
+            "x".repeat(MAX_DEVICE_NAME_CHARS + 1)
+        );
         for bad in [
             r#"{"type":"play","id":9,"track":"x"}"#,
             r#"{"type":"pause","id":9,"positionMs":1}"#,
             r#"{"type":"volume","id":9,"percent":400}"#,
+            r#"{"type":"output","id":9}"#,
+            r#"{"type":"output","device":null}"#,
+            r#"{"type":"output","device":{"name":"A"}}"#,
+            r#"{"type":"output","device":{"name":"A","nth":0,"id":"x"}}"#,
+            r#"{"type":"output","device":{"name":"","nth":0}}"#,
+            r#"{"type":"output","device":{"name":"A","nth":64}}"#,
+            too_long.as_str(),
         ] {
             assert_eq!(
                 decode_host(bad.as_bytes()),

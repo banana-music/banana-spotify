@@ -30,6 +30,8 @@ tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time"] }
 url = "2.5"
 # The output check before a player is made (src/output.rs). The same cpal rodio uses, patched below.
 cpal = "0.16"
+# The sink on the chosen output device (src/output.rs): the rodio librespot uses, with its features.
+rodio = { version = "0.21", default-features = false, features = ["playback"] }
 
 # cpal 0.16.0 ends the add-on inside Banana's sandbox as soon as sound starts. vendor/cpal is that release with one
 # line changed; see vendor/README.md. rodio 0.21 and librespot take 0.16 only, so a newer cpal cannot be used yet.
