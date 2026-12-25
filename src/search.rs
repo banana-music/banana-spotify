@@ -166,6 +166,7 @@ fn to_track(data: TrackData) -> Option<Track> {
         permalink: Some(format!("https://open.spotify.com/track/{id}")),
         artwork_url,
         artists,
+        isrc: None,
         id: uri,
     })
 }
@@ -225,6 +226,7 @@ mod tests {
         assert_eq!(
             parse(&body).unwrap().unwrap(),
             [Track {
+                isrc: None,
                 id: song.into(),
                 title: "Night Drive".into(),
                 artist: "Band, Guest".into(),

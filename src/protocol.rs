@@ -54,6 +54,8 @@ pub struct Features {
     pub artist_banner: bool,
     /// The reasons `outputBusy` and `noOutput` on a failed play, with `playback_reason`.
     pub output_reason: bool,
+    /// `isrc` on a track: Listen together finds the same recording on another service by it.
+    pub isrc: bool,
 }
 
 impl Features {
@@ -70,6 +72,7 @@ impl Features {
             playback_reason: has("playbackReason"),
             artist_banner: has("artistBanner"),
             output_reason: has("outputReason"),
+            isrc: has("isrc"),
         }
     }
 }
@@ -291,6 +294,10 @@ pub struct Release {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Track {
+    /// The recording's ISRC, as twelve upper-case letters and digits, where the metadata service gives it. Needs `isrc`
+    /// in [`Features`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isrc: Option<String>,
     pub id: String,
     pub title: String,
     pub artist: String,
@@ -305,6 +312,23 @@ pub struct Track {
     /// Needs `artists` in [`Features`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub artists: Vec<Credit>,
+}
+
+/// An ISRC in the one form Banana takes: two letters, three letters or digits, seven digits, upper case, no hyphens.
+pub fn clean_isrc(raw: &str) -> Option<String> {
+    let code: String = raw
+        .chars()
+        .filter(|c| *c != '-')
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    let bytes = code.as_bytes();
+    let fine = bytes.len() == 12
+        && bytes[..2].iter().all(u8::is_ascii_uppercase)
+        && bytes[2..5]
+            .iter()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        && bytes[5..].iter().all(u8::is_ascii_digit);
+    fine.then_some(code)
 }
 
 /// The add-on to Banana.
@@ -453,6 +477,9 @@ impl AddonMessage {
             } => (tracks, std::slice::from_mut(collection)),
             _ => return self,
         };
+        if !features.isrc {
+            tracks.iter_mut().for_each(|track| track.isrc = None);
+        }
         if !features.artists {
             tracks.iter_mut().for_each(|track| track.artists.clear());
             releases.iter_mut().for_each(|one| one.artists.clear());
@@ -711,6 +738,41 @@ mod tests {
     }
 
     #[test]
+    fn an_isrc_goes_out_only_in_its_one_form_and_only_to_a_banana_that_reads_it() {
+        assert_eq!(
+            clean_isrc("us-rc1-17-00001").as_deref(),
+            Some("USRC11700001")
+        );
+        assert_eq!(clean_isrc("USRC1170000"), None);
+        assert_eq!(clean_isrc("1SRC11700001"), None);
+        let song = Track {
+            isrc: Some("USRC11700001".into()),
+            id: "spotify:track:4cOdK2wGLETKBW3PvgPWqT".into(),
+            title: "Song".into(),
+            artist: "Band".into(),
+            album: None,
+            duration_ms: Some(1000),
+            permalink: None,
+            artwork_url: None,
+            artists: Vec::new(),
+        };
+        let results = || AddonMessage::Results {
+            id: 1,
+            tracks: vec![song.clone()],
+        };
+        let older = results().for_features(Features::parse("artists"));
+        let AddonMessage::Results { tracks, .. } = older else {
+            unreachable!()
+        };
+        assert_eq!(tracks[0].isrc, None, "a Banana without the word gets none");
+        let newer = results().for_features(Features::parse("artists isrc"));
+        let AddonMessage::Results { tracks, .. } = newer else {
+            unreachable!()
+        };
+        assert_eq!(tracks[0].isrc.as_deref(), Some("USRC11700001"));
+    }
+
+    #[test]
     fn playback_and_sign_in_frames_match_host_contract() {
         assert_eq!(
             decode_host(br#"{"type":"play","id":9,"track":"spotify:track:x","positionMs":1500}"#)
@@ -953,6 +1015,7 @@ mod tests {
         }
 
         let song = Track {
+            isrc: None,
             id: "spotify:track:4cOdK2wGLETKBW3PvgPWqT".into(),
             title: "Song".into(),
             artist: "Band".into(),
