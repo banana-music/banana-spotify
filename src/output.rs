@@ -6,8 +6,8 @@
 //! play after the listener picked another output in Windows finds that one.
 //!
 //! `librespot` opens only the default or the first device with a given name, and Windows can have several with one name.
-//! [`DeviceSink`] opens the one Banana means. When that device is gone or another program holds it for itself, the
-//! player uses the default.
+//! [`DeviceSink`] opens the one Banana means. When that device is gone, or another program still holds it for itself
+//! after the same tries as a busy default, the player uses the default.
 
 use std::thread;
 use std::time::Duration;
@@ -62,15 +62,12 @@ impl OutputProblem {
     }
 }
 
-/// Tries the output a new player uses: the device Banana chose when it takes a stream, or else Windows' default.
+/// Tries the device Banana chose, or Windows' default without one. A chosen device Windows doesn't have is `Missing`.
 pub fn check(chosen: Option<&OutputDevice>) -> Result<(), OutputProblem> {
-    if chosen
-        .and_then(find)
-        .is_some_and(|device| try_stream(&device).is_ok())
-    {
-        return Ok(());
+    match chosen {
+        Some(chosen) => try_stream(&find(chosen).ok_or(OutputProblem::Missing)?),
+        None => check_default(),
     }
-    check_default()
 }
 
 /// Tries Windows' default output.

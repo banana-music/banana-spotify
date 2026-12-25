@@ -73,7 +73,7 @@ Results map to Banana's `Track` contract: tracks without a valid 22-character ba
 
 `src/playback.rs` drives a `librespot` player with the `rodio` sink and `SoftMixer`. `playback` messages report `playing`, `paused`, `ended` or `failed` with `positionMs` once a second, and carry the id of the play they belong to. Before it makes a player, `src/output.rs` tries Windows' default output with a stream that is never started. When the output is busy (Windows says another program holds it; asked again for about a second first) or missing, the play fails with `reason` `outputBusy` or `noOutput`, for a Banana that names `playbackReason` and `outputReason`, and no player is kept, so the next play asks Windows again. Any other problem is left to the player, which tries more formats.
 
-Banana's `output` message names the device chosen in its Settings by its Windows name and its place among devices with that name. The player is made with `output::DeviceSink`, `librespot`'s `rodio` sink opened on that device, and with the default sink when the device is gone or won't take a stream. A new device under a playing song makes a new player that loads the song where it was, paused or playing as it was.
+Banana's `output` message names the device chosen in its Settings by its Windows name and its place among devices with that name. The player is made with `output::DeviceSink`, `librespot`'s `rodio` sink opened on that device, and with the default sink when the device is gone or won't take a stream. A busy device is asked again for about a second first, as the default is. A new device under a playing song makes a new player that loads the song where it was, paused or playing as it was.
 
 ## Connections
 

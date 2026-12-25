@@ -619,17 +619,16 @@ impl Playback {
     /// panic still fails the play).
     ///
     /// A busy output is asked again a few times first: Banana's own player can still be letting go of an output it held
-    /// for itself (exclusive mode) when the first Spotify song after a local one comes.
+    /// for itself (exclusive mode) when the first Spotify song after a local one comes. That goes for the device chosen in
+    /// Banana too, which Banana names on purpose while its own stream holds it. Only when that device is still busy, or
+    /// is gone, does the player use the default, which is then asked the same way.
     fn output_ready(&mut self, id: u32) -> bool {
-        let mut checked = (self.check_output)(self.device.as_ref());
-        for _ in 0..BUSY_TRIES {
-            if checked != Err(OutputProblem::Busy) {
-                break;
-            }
-            thread::sleep(BUSY_PAUSE);
-            checked = (self.check_output)(self.device.as_ref());
+        if let Some(chosen) = self.device.clone()
+            && matches!(self.ask(Some(&chosen)), Ok(()) | Err(OutputProblem::Other))
+        {
+            return true;
         }
-        match checked {
+        match self.ask(None) {
             Ok(()) | Err(OutputProblem::Other) => true,
             Err(problem) => {
                 (self.events)(AddonMessage::Playback {
@@ -642,6 +641,19 @@ impl Playback {
                 false
             }
         }
+    }
+
+    /// [`Playback::check_output`] for `device`, or the default without one, asked again while it is busy.
+    fn ask(&self, device: Option<&OutputDevice>) -> Result<(), OutputProblem> {
+        let mut checked = (self.check_output)(device);
+        for _ in 0..BUSY_TRIES {
+            if checked != Err(OutputProblem::Busy) {
+                break;
+            }
+            thread::sleep(BUSY_PAUSE);
+            checked = (self.check_output)(device);
+        }
+        checked
     }
 
     /// The play that waits for its session, when `id` is that play.
@@ -825,6 +837,53 @@ mod tests {
         assert_eq!(at(&tracker), Some((3, 61_000, true)));
         tracker.stopped();
         assert_eq!(at(&tracker), None);
+    }
+
+    #[test]
+    fn a_busy_chosen_device_is_asked_again_like_the_default_before_the_default_is_used() {
+        use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+        static CHOSEN: AtomicU32 = AtomicU32::new(0);
+        static DEFAULT: AtomicU32 = AtomicU32::new(0);
+        let mut playback = playback();
+        playback.set_output(Some(OutputDevice {
+            name: "Monitor".into(),
+            nth: 1,
+        }));
+        // Busy twice, as while Banana's own exclusive stream lets go, then free: the chosen device, never the default.
+        playback.check_output = |device| {
+            let counter = if device.is_some() { &CHOSEN } else { &DEFAULT };
+            if device.is_some() && counter.fetch_add(1, SeqCst) < 2 {
+                Err(OutputProblem::Busy)
+            } else {
+                Ok(())
+            }
+        };
+        assert!(playback.output_ready(1));
+        assert_eq!((CHOSEN.load(SeqCst), DEFAULT.load(SeqCst)), (3, 0));
+
+        // Still busy after every try: the default.
+        static HELD: AtomicU32 = AtomicU32::new(0);
+        playback.check_output = |device| match device {
+            Some(_) => {
+                HELD.fetch_add(1, SeqCst);
+                Err(OutputProblem::Busy)
+            }
+            None => Ok(()),
+        };
+        assert!(playback.output_ready(2));
+        assert_eq!(HELD.load(SeqCst), BUSY_TRIES + 1);
+
+        // Gone: the default at once.
+        static GONE: AtomicU32 = AtomicU32::new(0);
+        playback.check_output = |device| match device {
+            Some(_) => {
+                GONE.fetch_add(1, SeqCst);
+                Err(OutputProblem::Missing)
+            }
+            None => Ok(()),
+        };
+        assert!(playback.output_ready(3));
+        assert_eq!(GONE.load(SeqCst), 1);
     }
 
     #[test]
