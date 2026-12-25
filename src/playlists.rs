@@ -16,7 +16,8 @@ pub const ROOTLIST_PAGE: usize = 30;
 /// The most songs one playlist answer is read for.
 const MAX_ITEMS: usize = 20_000;
 
-fn path_name(username: &str) -> Option<String> {
+/// `username` as one step of a path.
+pub(crate) fn path_name(username: &str) -> Option<String> {
     if username.is_empty() || username.len() > 64 {
         return None;
     }

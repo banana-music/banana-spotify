@@ -34,7 +34,7 @@ To remove it, press Uninstall and then Confirm uninstall on the same card. That 
 ## Known problems
 
 - For some accounts Spotify refuses the keys that songs need, so search and pages work but nothing plays. This is [librespot issue #1649](https://github.com/librespot-org/librespot/issues/1649), on Spotify's side. This add-on can't fix it.
-- The search query, the metadata service, the liked songs list and the playlist service are undocumented, so Spotify can break them without notice.
+- The search query, the metadata service, the liked songs list, the playlist service and the profiles are undocumented, so Spotify can break them without notice.
 - The add-on plays on Windows' default sound output. When another program holds that output for itself, as some sound mixers do, or there is none, nothing plays, and Banana says why. Pick another output in Windows, then press Retry.
 
 ## What has been tested
@@ -60,9 +60,10 @@ Every request uses the signed-in `librespot` session's `login5` bearer token (`S
 | The wide picture of an artist page | The `queryArtistOverview` query on `api-partner.spotify.com/pathfinder`, beside the page and only for a Banana that names `artistBanner`. A page that is ready waits at most 0.6 seconds for it and otherwise goes out without one. |
 | Liked songs | The context `spotify:user:<name>:collection` from `context-resolve` on the session's access point, as librespot's `SpClient::get_context` names it, then the songs' details from the metadata service. Pages of 30. The place in the list stays in the add-on's memory; Banana gets only a random handle for it, which works again after a failed page and not after a sign-out. A next answer is followed only on `/context-resolve/v1/` and `/collection/v1/`. |
 | Playlists | The account's list from `/playlist/v2/user/<name>/rootlist` and a playlist from `/playlist/v2/playlist/<id>` on the session's access point, the requests librespot's `SpClient::get_rootlist` and `SpClient::get_playlist` make, then the songs' details from the metadata service. The list comes 30 at a time and a playlist's songs 50 at a time, each next page by a random handle as for liked songs. Folders are left out, and a playlist's picture is passed on only when it is on `i.scdn.co`. |
+| Names of accounts | The public profile from `/user-profile-view/v3/profile/<name>` on the session's access point, the request librespot's `SpClient::get_user_profile` makes: once for the account at a new sign-in, and once for the owner of a playlist that is opened. A playlist that is ready waits at most 0.6 seconds for it. The list of playlists waits for none and asks for none. The names stay in memory. Without one, the add-on leaves the account's name out and says `Spotify` for an owner, never the username. |
 | Links | The song's details from the metadata service, as for liked songs. The Web API answers this session's token with 429 from the first request. |
 
-All six are undocumented and can change without notice, except the Web API search. Whether Spotify gives the liked songs to a sign-in that asked only for `streaming` is not known yet; when it refuses, the add-on answers `unsupported` and playback is not touched. `src/search.rs` holds the hash that names the search query. When Spotify drops that query, the hash needs an update. The same goes for `src/banner.rs`, where only the wide picture is lost until then.
+All seven are undocumented and can change without notice, except the Web API search. Whether Spotify gives the liked songs to a sign-in that asked only for `streaming` is not known yet; when it refuses, the add-on answers `unsupported` and playback is not touched. `src/search.rs` holds the hash that names the search query. When Spotify drops that query, the hash needs an update. The same goes for `src/banner.rs`, where only the wide picture is lost until then.
 
 After a 429 the add-on sends nothing more to that service until the time Spotify named, or for 30 seconds. It keeps the last 32 pages in memory for 10 minutes and writes none of them to disk. Signing out empties them.
 

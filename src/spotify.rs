@@ -28,6 +28,7 @@ use crate::free_account;
 use crate::library;
 use crate::memory::{KeptPlaylist, Memory, Page, Service};
 use crate::pages;
+use crate::people;
 use crate::playlists;
 use crate::protocol::{
     Credit, ErrorCode, Features, MAX_CREDITS, MAX_QUERY_BYTES, MAX_TRACKS, MAX_URL_BYTES, Release,
@@ -64,6 +65,10 @@ const HOLLOW_WAIT: Duration = Duration::from_millis(250);
 const CLIENT_TOKEN_TIMEOUT: Duration = Duration::from_secs(3);
 /// How long a page that is ready waits for its wide picture's address, which is asked for beside it.
 const BANNER_GRACE: Duration = Duration::from_millis(600);
+/// How long a playlist whose songs are ready waits for its owner's name, which is asked for beside them.
+const NAME_GRACE: Duration = Duration::from_millis(600);
+/// How long a new sign-in waits for the account's own name. Banana asks for it then and not again.
+const OWN_NAME_GRACE: Duration = Duration::from_secs(2);
 const JSON: &str = "application/json";
 const PROTOBUF: &str = "application/x-protobuf";
 const OAUTH_SCOPES: [&str; 1] = ["streaming"];
@@ -242,10 +247,11 @@ impl AccountStore {
     }
 
     /// Reads whether reusable `librespot` credentials exist in `BANANA_ADDON_DATA` and returns the
-    /// sanitized username when present.
+    /// username when present. It is for asking Spotify and never shown: see [`people`].
     pub fn cached_username(&self) -> Option<String> {
-        let creds = self.load_credentials()?;
-        sanitize_display(creds.username.as_deref()?)
+        self.load_credentials()?
+            .username
+            .filter(|name| !name.is_empty())
     }
 
     /// Removes stored `librespot` credentials, cached audio files and half-downloaded songs from `BANANA_ADDON_DATA`.
@@ -279,7 +285,7 @@ fn remove_dir_contents(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn sanitize_display(raw: &str) -> Option<String> {
+pub(crate) fn sanitize_display(raw: &str) -> Option<String> {
     let cleaned = clean_text(raw)?;
     Some(cleaned.chars().take(60).collect())
 }
@@ -616,6 +622,33 @@ impl<H: SpotifyHttp> SpotifyClient<H> {
         }
     }
 
+    /// The name to show for the account `username`, from its public profile. Each profile is read once, also one without a name;
+    /// only one that did not come is asked for again. `account` is as for [`Self::page`].
+    pub fn name(&self, username: &str, account: u64, access: &Access) -> Option<String> {
+        if let Some(known) = self.memory.name(username) {
+            return known;
+        }
+        if self.memory.refused(Service::Profile, Instant::now()) {
+            return None;
+        }
+        let path = people::profile_path(username)?;
+        let url = Url::parse(&access.base_url).ok()?.join(&path).ok()?;
+        let response = self
+            .ask(Service::Profile, &json_get(url.into()), access)
+            .ok()?;
+        let name = match response.status {
+            200 => people::parse(username, &response.body),
+            404 => None,
+            400 | 401 | 403 | 412 => {
+                self.memory.refuse(Service::Profile, Instant::now());
+                return None;
+            }
+            _ => return None,
+        };
+        self.memory.keep_name(account, username, name.clone());
+        name
+    }
+
     /// One page of the account's liked songs, the handle of the page after it, and whether the list goes on past what the
     /// add-on can reach. `cursor` is the `next` of the page before, or none for the first; `account` is
     /// [`Memory::account`]. A handle works again after a failure, and none from before a sign-out does.
@@ -758,7 +791,12 @@ impl<H: SpotifyHttp> SpotifyClient<H> {
             }
             answer => answer?,
         };
-        let list = playlists::parse_rootlist(&body, from)?;
+        let mut list = playlists::parse_rootlist(&body, from)?;
+        // The list waits for no name and asks for none: only a playlist that is opened shows its owner.
+        for one in &mut list.playlists {
+            let name = self.memory.name(&one.artist).flatten();
+            one.artist = people::shown_owner(&one.artist, name);
+        }
         let mut incomplete = list.incomplete;
         let next = match list.next {
             Some(from) => {
@@ -777,16 +815,22 @@ impl<H: SpotifyHttp> SpotifyClient<H> {
         Ok((list.playlists, next, incomplete))
     }
 
-    /// A playlist's page: what it is and its first songs. The rest come a page at a time ([`Self::playlist_tracks`]).
-    pub fn playlist(
+    /// A playlist's page: what it is and its first songs. The rest come a page at a time ([`Self::playlist_tracks`]). `ask_name`
+    /// gets the owner's username and asks for the name beside the songs; what it gives back is called once they are here.
+    pub fn playlist<N: FnOnce() -> Option<String>>(
         &self,
         uri: &str,
         access: &Access,
+        ask_name: impl FnOnce(&str) -> N,
     ) -> Result<(Release, Vec<Track>), SpotifyFailure> {
         let path = playlists::playlist_path(uri).ok_or_else(SpotifyFailure::unsupported)?;
         let found = playlists::parse_playlist(&self.playlist_service(&path, access)?, uri)?;
         let (first, _) = playlists::cut(&found.tracks, 0);
-        Ok((found.release, self.songs(&first, access)?))
+        let mut release = found.release;
+        let name = people::has_profile(&release.artist).then(|| ask_name(&release.artist));
+        let songs = self.songs(&first, access)?;
+        release.artist = people::shown_owner(&release.artist, name.and_then(|name| name()));
+        Ok((release, songs))
     }
 
     /// One page of a playlist's songs, the handle of the page after, and whether the playlist holds more than Spotify
@@ -1303,7 +1347,29 @@ impl Lookups {
         self.client
             .memory
             .may_ask(Service::Metadata, Instant::now())?;
-        self.client.playlist(uri, &self.access(true)?)
+        self.client.playlist(uri, &self.access(true)?, |owner| {
+            let name = self.start_name(owner);
+            move || name?.recv_timeout(NAME_GRACE).ok().flatten()
+        })
+    }
+
+    /// Asks for the name of the account `username` on a thread of its own, so nothing takes longer for it. One that comes too
+    /// late is there the next time: see [`SpotifyClient::name`].
+    fn start_name(&self, username: &str) -> Option<mpsc::Receiver<Option<String>>> {
+        let (told, answer) = mpsc::channel();
+        let (lookups, username) = (self.clone(), username.to_owned());
+        thread::Builder::new()
+            .name("account-name".into())
+            .spawn(move || {
+                let known = lookups.client.memory.name(&username);
+                let name = known.unwrap_or_else(|| {
+                    let access = lookups.access(true).ok()?;
+                    lookups.client.name(&username, lookups.account, &access)
+                });
+                told.send(name)
+            })
+            .ok()?;
+        Some(answer)
     }
 
     /// One page of a playlist's songs: see [`SpotifyClient::playlist_tracks`].
@@ -1387,15 +1453,15 @@ impl SpotifyRuntime {
     }
 
     /// Returns `(signed_in, display_name)` using the live session when active, otherwise checking
-    /// reusable `librespot` credentials stored inside `BANANA_ADDON_DATA`.
+    /// reusable `librespot` credentials stored inside `BANANA_ADDON_DATA`. There is no name before the profile was read, and
+    /// the username never stands in for it.
     pub fn account_status(&self) -> (bool, Option<String>) {
-        if let Some(session) = &self.session
-            && !session.is_invalid()
-        {
-            return (true, sanitize_display(&session.username()));
-        }
-        match self.account.cached_username() {
-            Some(display) => (true, Some(display)),
+        let live = self.session.as_ref().filter(|live| !live.is_invalid());
+        let username = live
+            .map(Session::username)
+            .or_else(|| self.account.cached_username());
+        match username {
+            Some(username) => (true, self.client.memory.name(&username).flatten()),
             None => (false, None),
         }
     }
@@ -1425,11 +1491,7 @@ impl SpotifyRuntime {
         }
         if self.account.load_credentials().is_some() {
             match self.connected_session() {
-                Ok(session) => {
-                    return Ok(AccountView::signed_in(sanitize_display(
-                        &session.username(),
-                    )));
-                }
+                Ok(session) => return Ok(AccountView::signed_in(self.own_name(session))),
                 // Spotify refused the stored sign-in, which is forgotten now: a new one starts below.
                 Err(failure) if failure.code == ErrorCode::SignedOut => {}
                 Err(failure) => return Err(failure),
@@ -1478,8 +1540,16 @@ impl SpotifyRuntime {
             return;
         };
         if let Ok(Some(session)) = self.rt.block_on(pending.task) {
-            self.replace_session(session);
+            self.replace_session(session.clone());
+            self.own_name(session);
         }
+    }
+
+    /// The name of the account `session` is for, once it comes or after a moment without it.
+    fn own_name(&self, session: Session) -> Option<String> {
+        let username = session.username();
+        let name = self.lookups_with(session).start_name(&username)?;
+        name.recv_timeout(OWN_NAME_GRACE).ok().flatten()
     }
 
     /// Signs out an account that Spotify said has no Premium. `librespot` stored its credentials before that was known,
@@ -1521,12 +1591,16 @@ impl SpotifyRuntime {
     /// Searches, links and pages for the signed-in session, connecting it first when needed.
     pub fn lookups(&mut self) -> Result<Lookups, SpotifyFailure> {
         let session = self.connected_session()?;
-        Ok(Lookups {
+        Ok(self.lookups_with(session))
+    }
+
+    fn lookups_with(&self, session: Session) -> Lookups {
+        Lookups {
             account: self.client.memory.account(),
             client: self.client.clone(),
             session,
             handle: self.handle(),
-        })
+        }
     }
 
     fn session_config(&self) -> Result<SessionConfig, SpotifyFailure> {
@@ -1801,7 +1875,7 @@ mod tests {
         let client = SpotifyClient::new(http);
         let account = client.memory.account();
         let uri = playlist(1);
-        let (release, _) = client.playlist(&uri, &access()).unwrap();
+        let (release, _) = client.playlist(&uri, &access(), |_| || None).unwrap();
         assert_eq!(
             (release.title.as_str(), release.track_count),
             ("Drive", Some(60))
@@ -1821,7 +1895,9 @@ mod tests {
             .playlist_tracks(&uri, Some(&handle), account, &access())
             .unwrap();
         assert_eq!(next, None, "the last ten");
-        let gone = client.playlist(&playlist(3), &access()).unwrap_err();
+        let gone = client
+            .playlist(&playlist(3), &access(), |_| || None)
+            .unwrap_err();
         assert_eq!(gone.code, ErrorCode::NotFound);
         let urls = client.http.urls();
         assert_eq!(
@@ -1850,6 +1926,134 @@ mod tests {
         assert!(client.memory.kept_playlist(path).is_some());
         client.memory.sign_out();
         assert!(client.memory.kept_playlist(path).is_none());
+    }
+
+    const CODE: &str = "21madeupmadeupmadeupmadeu";
+
+    #[test]
+    fn a_playlist_shows_its_owners_name_and_a_profile_is_read_once() {
+        use crate::playlists::tests::{answer, meta, playlist};
+        use librespot_protocol::playlist4_external::{ListAttributes, SelectedListContent};
+        use protobuf::Message;
+        let page = |owner: &str| {
+            let song = ["spotify:track:0000000000000000000001".to_owned()];
+            let mut list =
+                SelectedListContent::parse_from_bytes(&answer(&song, Vec::new(), 1)).unwrap();
+            let mut attributes = ListAttributes::new();
+            attributes.set_name("Drive".into());
+            list.attributes = Some(attributes).into();
+            list.set_owner_username(owner.into());
+            list.write_to_bytes().unwrap()
+        };
+        let all = || {
+            answer(
+                &[playlist(1), playlist(2), playlist(3)],
+                vec![
+                    meta("A", CODE, 1, &[]),
+                    meta("B", "someone", 1, &[]),
+                    meta("C", "spotify", 1, &[]),
+                ],
+                3,
+            )
+        };
+        let http = FakeHttp::default()
+            .then(200, all())
+            .then(200, page(CODE))
+            .then(200, r#"{"name":"Ana Silva"}"#)
+            .then(200, no_details())
+            // Opened again: the profile is known.
+            .then(200, page(CODE))
+            .then(200, no_details())
+            // Spotify's own account has no profile to read.
+            .then(200, page("spotify"))
+            .then(200, no_details())
+            // A name that is late.
+            .then(200, page("someone"))
+            .then(200, no_details())
+            .then(200, all());
+        let client = SpotifyClient::new(http);
+        let account = client.memory.account();
+        let owners = || -> Vec<String> {
+            let (list, ..) = client.playlists(None, account, CODE, &access()).unwrap();
+            list.into_iter().map(|one| one.artist).collect()
+        };
+        let open = || {
+            let ask = |owner: &str| {
+                let name = client.name(owner, account, &access());
+                move || name
+            };
+            let (release, _) = client.playlist(&playlist(1), &access(), ask).unwrap();
+            release.artist
+        };
+        assert_eq!(owners(), ["Spotify", "Spotify", "spotify"], "no code");
+        assert_eq!(client.http.urls().len(), 1, "the list asks for no profile");
+        assert_eq!(open(), "Ana Silva");
+        assert!(
+            client.http.urls()[2]
+                .contains(&format!("spotify.com/user-profile-view/v3/profile/{CODE}?")),
+            "{}",
+            client.http.urls()[2]
+        );
+        assert_eq!(open(), "Ana Silva");
+        assert_eq!(open(), "spotify");
+        let (late, _) = client
+            .playlist(&playlist(2), &access(), |_| || None)
+            .unwrap();
+        assert_eq!(late.artist, "Spotify");
+        assert_eq!(owners(), ["Ana Silva", "Spotify", "spotify"]);
+        assert_eq!(client.http.urls().len(), 11);
+        client.memory.sign_out();
+        assert_eq!(client.memory.name(CODE), None);
+        client.memory.keep_name(account, CODE, Some("late".into()));
+        assert_eq!(client.memory.name(CODE), None, "of the account before");
+    }
+
+    #[test]
+    fn a_profile_that_does_not_come_stops_nothing_else() {
+        let http = FakeHttp::default()
+            .with(Err(SpotifyFailure::offline()))
+            .then(500, "")
+            .then(404, "")
+            .limited(Some("60"))
+            .then(200, no_details());
+        let client = SpotifyClient::new(http);
+        let name = |who| client.name(who, 0, &access());
+        assert_eq!(name("a"), None);
+        assert_eq!(name("a"), None);
+        assert_eq!(client.memory.name("a"), None, "asked for again next time");
+        assert_eq!(name("a"), None);
+        assert_eq!(client.memory.name("a"), Some(None), "there is no profile");
+        assert_eq!(name("b"), None);
+        assert_eq!(name("c"), None);
+        assert_eq!(client.http.urls().len(), 4, "Spotify wants quiet");
+        let song = ["spotify:track:0000000000000000000001".to_owned()];
+        assert!(client.songs(&song, &access()).is_ok(), "the lists go on");
+
+        let refusing = SpotifyClient::new(FakeHttp::default().then(403, ""));
+        for who in ["a", "b", "a"] {
+            assert_eq!(refusing.name(who, 0, &access()), None);
+        }
+        assert_eq!(refusing.http.urls().len(), 1, "left alone for a while");
+    }
+
+    #[test]
+    fn a_connected_account_shows_its_name_and_never_the_code() {
+        let dir = std::env::temp_dir().join(format!("banana-spotify-name-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let paths = AddonPaths::new(dir.clone()).unwrap();
+        // Made up here, never a real sign-in.
+        let made_up = Credentials::with_password(CODE, "made-up");
+        paths.librespot_cache().unwrap().save_credentials(&made_up);
+        let mut runtime =
+            SpotifyRuntime::with_account_store(AccountStore::with_paths(paths)).unwrap();
+        assert_eq!(runtime.status(), AccountView::signed_in(None));
+        let memory = Arc::clone(&runtime.client.memory);
+        memory.keep_name(memory.account(), CODE, Some("Ana Silva".into()));
+        assert_eq!(
+            runtime.status(),
+            AccountView::signed_in(Some("Ana Silva".into()))
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

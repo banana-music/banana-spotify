@@ -1,0 +1,109 @@
+//! The names of Spotify accounts. Spotify's lists say who made a playlist with the account's username, and for most accounts
+//! that is a row of random letters and digits. The name people see is in the account's public profile, which librespot asks for
+//! too (`SpClient::get_user_profile`). Nothing needs it: any failure only leaves the name out.
+
+use crate::playlists::path_name;
+use crate::spotify::sanitize_display;
+use serde::Deserialize;
+
+/// Spotify's own account. It needs no profile, and Banana writes its name.
+const SPOTIFY: &str = "spotify";
+/// Stands for an owner whose name is not known: a playlist needs one, and the username is never it.
+const UNNAMED: &str = "Spotify";
+/// A username this long was made by Spotify, not chosen by a person.
+const MADE_UP_LEN: usize = 20;
+
+/// Where the profile of `username` is. The account's own lists are left out of it.
+pub fn profile_path(username: &str) -> Option<String> {
+    let name = path_name(username)?;
+    Some(format!(
+        "/user-profile-view/v3/profile/{name}?playlist_limit=0&artist_limit=0&episode_limit=0"
+    ))
+}
+
+#[derive(Deserialize)]
+struct Profile {
+    name: Option<String>,
+}
+
+/// The name in the answer of `profile_path(username)`. None when there is none, also when it only repeats a username that
+/// Spotify made up.
+pub fn parse(username: &str, body: &[u8]) -> Option<String> {
+    let profile: Profile = serde_json::from_slice(body).ok()?;
+    let name = sanitize_display(&profile.name?)?;
+    (name != username || username.len() < MADE_UP_LEN).then_some(name)
+}
+
+/// Whether the profile of `owner` says more than the add-on knows.
+pub fn has_profile(owner: &str) -> bool {
+    owner != SPOTIFY
+}
+
+/// What a playlist of `owner` says it is by, when its profile gave `name`. Someone who calls themselves Spotify gets no name,
+/// so that nobody passes for it.
+pub fn shown_owner(owner: &str, name: Option<String>) -> String {
+    if !has_profile(owner) {
+        return SPOTIFY.to_owned();
+    }
+    name.filter(|name| !name.eq_ignore_ascii_case(SPOTIFY))
+        .unwrap_or_else(|| UNNAMED.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CODE: &str = "21madeupmadeupmadeupmadeu";
+
+    #[test]
+    fn a_profile_gives_the_name_and_never_the_code() {
+        let name = |body: &str| parse(CODE, body.as_bytes());
+        assert_eq!(
+            name(r#"{"uri":"spotify:user:x","name":" Ana\n\u202eSilva ","image_url":""}"#)
+                .as_deref(),
+            Some("Ana Silva"),
+            "cleaned like every other text"
+        );
+        assert_eq!(
+            name(&format!(r#"{{"name":"{}"}}"#, "é".repeat(100))),
+            Some("é".repeat(60)),
+            "as short as Banana takes a name"
+        );
+        for nothing in [
+            r#"{"uri":"spotify:user:x"}"#,
+            r#"{"name":null}"#,
+            r#"{"name":" \u200b "}"#,
+            r#"{"name":7}"#,
+            "<html>",
+            "",
+        ] {
+            assert_eq!(name(nothing), None, "{nothing}");
+        }
+        assert_eq!(name(&format!(r#"{{"name":"{CODE}"}}"#)), None);
+        assert_eq!(
+            parse("nate", br#"{"name":"nate"}"#).as_deref(),
+            Some("nate"),
+            "a username its owner chose is a name"
+        );
+    }
+
+    #[test]
+    fn a_profile_is_asked_for_by_username_only() {
+        assert_eq!(
+            profile_path("a b/../c?d").as_deref(),
+            Some(
+                "/user-profile-view/v3/profile/a%20b%2F..%2Fc%3Fd?playlist_limit=0&artist_limit=0&episode_limit=0"
+            )
+        );
+        assert_eq!(profile_path(""), None);
+        assert_eq!(profile_path(&"a".repeat(65)), None);
+    }
+
+    #[test]
+    fn an_owner_without_a_name_is_not_shown_by_the_code() {
+        assert_eq!(shown_owner(CODE, Some("Ana".into())), "Ana");
+        assert_eq!(shown_owner(CODE, None), "Spotify");
+        assert_eq!(shown_owner(CODE, Some("spotify".into())), "Spotify");
+        assert_eq!(shown_owner("spotify", None), "spotify");
+    }
+}
