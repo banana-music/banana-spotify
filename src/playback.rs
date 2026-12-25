@@ -395,6 +395,10 @@ impl Output {
     }
 }
 
+/// How many more times a busy output is asked before the play fails, and the pause before each: about a second in all.
+const BUSY_TRIES: u32 = 4;
+const BUSY_PAUSE: Duration = Duration::from_millis(250);
+
 /// A play Banana asked for that waits for the session: connecting can take a while, and Banana's controls for the
 /// play must not wait with it.
 struct Wanted {
@@ -500,11 +504,24 @@ impl Playback {
         Ok(())
     }
 
-    /// Whether Windows' sound output takes a stream now, for a new player. When it doesn't, play `id` fails with the reason
-    /// and no player is kept, so the next play or Retry asks Windows again and finds the output the listener picked since.
+    /// Whether Windows' sound output takes a stream now, for a new player. When it is busy or missing, play `id` fails with
+    /// the reason and no player is kept, so the next play or Retry asks Windows again and finds the output the listener
+    /// picked since. Any other problem leaves it to the player, which tries more formats than this check (and its caught
+    /// panic still fails the play).
+    ///
+    /// A busy output is asked again a few times first: Banana's own player can still be letting go of an output it held
+    /// for itself (exclusive mode) when the first Spotify song after a local one comes.
     fn output_ready(&mut self, id: u32) -> bool {
-        match (self.check_output)() {
-            Ok(()) => true,
+        let mut checked = (self.check_output)();
+        for _ in 0..BUSY_TRIES {
+            if checked != Err(OutputProblem::Busy) {
+                break;
+            }
+            thread::sleep(BUSY_PAUSE);
+            checked = (self.check_output)();
+        }
+        match checked {
+            Ok(()) | Err(OutputProblem::Other) => true,
             Err(problem) => {
                 (self.events)(AddonMessage::Playback {
                     id,
@@ -751,18 +768,29 @@ mod tests {
         assert!(!playback.output_ready(1));
         playback.check_output = || Err(OutputProblem::Missing);
         assert!(!playback.output_ready(2));
+        // Anything else is left to the player, which tries more formats.
         playback.check_output = || Err(OutputProblem::Other);
-        assert!(!playback.output_ready(3));
+        assert!(playback.output_ready(3));
         // The listener picked another output: the next try finds it, and no player was kept from before.
         playback.check_output = || Ok(());
         assert!(playback.output_ready(4));
         assert!(playback.output.is_none());
+        // An output that is busy only for a moment, as when Banana's own player lets go of it: the play goes on.
+        static CHECKS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        playback.check_output = || {
+            if CHECKS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 2 {
+                Err(OutputProblem::Busy)
+            } else {
+                Ok(())
+            }
+        };
+        assert!(playback.output_ready(5));
+        assert_eq!(CHECKS.load(std::sync::atomic::Ordering::SeqCst), 3);
         assert_eq!(
             *said.lock().unwrap(),
             vec![
                 failed(1, Some(FailReason::OutputBusy)),
                 failed(2, Some(FailReason::NoOutput)),
-                failed(3, None),
             ]
         );
     }

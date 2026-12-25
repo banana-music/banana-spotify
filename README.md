@@ -70,7 +70,7 @@ After a 429 the add-on sends nothing more to that service until the time Spotify
 
 Results map to Banana's `Track` contract: tracks without a valid 22-character base62 id, title, or artist are dropped, control characters are stripped, artwork is restricted to `https://i.scdn.co/image/<40 hex digits>`, the one form Banana downloads, duplicates are removed by id, and answers are capped at 50 tracks.
 
-`src/playback.rs` drives a `librespot` player with the `rodio` sink and `SoftMixer`. `playback` messages report `playing`, `paused`, `ended` or `failed` with `positionMs` once a second, and carry the id of the play they belong to. Before it makes a player, `src/output.rs` tries Windows' default output with a stream that is never started. When that fails, the play fails with `reason` `outputBusy` (Windows says another program holds the output) or `noOutput`, for a Banana that names `playbackReason` and `outputReason`, and no player is kept, so the next play asks Windows again.
+`src/playback.rs` drives a `librespot` player with the `rodio` sink and `SoftMixer`. `playback` messages report `playing`, `paused`, `ended` or `failed` with `positionMs` once a second, and carry the id of the play they belong to. Before it makes a player, `src/output.rs` tries Windows' default output with a stream that is never started. When the output is busy (Windows says another program holds it; asked again for about a second first) or missing, the play fails with `reason` `outputBusy` or `noOutput`, for a Banana that names `playbackReason` and `outputReason`, and no player is kept, so the next play asks Windows again. Any other problem is left to the player, which tries more formats.
 
 ## Connections
 
