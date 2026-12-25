@@ -2189,8 +2189,8 @@ mod tests {
             .handle()
             .block_on(async { tokio::time::sleep(Duration::from_millis(1)).await });
 
-        // Signed out there is no session to ask with.
-        assert_eq!(runtime.lookups().err(), Some(SpotifyFailure::failed()));
+        // Signed out there is no session to ask with, and Banana is told so.
+        assert_eq!(runtime.lookups().err(), Some(SpotifyFailure::signed_out()));
         assert_eq!(
             runtime.kept_page("spotify:artist:0gxyHStUsqpMadRV0Di1Qt"),
             None
