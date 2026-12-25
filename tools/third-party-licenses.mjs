@@ -18,6 +18,19 @@ const TEXT_FOR = {
 const changed = (p) => !p.source && path.basename(path.dirname(path.dirname(p.manifest_path))) === 'vendor';
 
 /** The crates that `start` links, following normal dependencies only. */
+// By name, then by version number, so that the order doesn't depend on the order of the dependency walk.
+function byNameThenVersion(a, b) {
+  if (a.name !== b.name) return a.name < b.name ? -1 : 1;
+  const x = a.version.split(/[.+-]/);
+  const y = b.version.split(/[.+-]/);
+  for (let i = 0; i < Math.max(x.length, y.length); i++) {
+    const [p, q] = [x[i] ?? '', y[i] ?? ''];
+    const diff = /^\d+$/.test(p) && /^\d+$/.test(q) ? Number(p) - Number(q) : p < q ? -1 : p > q ? 1 : 0;
+    if (diff) return diff;
+  }
+  return 0;
+}
+
 export function linkedCrates(metadata, start) {
   const packages = new Map(metadata.packages.map((p) => [p.id, p]));
   const nodes = new Map(metadata.resolve.nodes.map((n) => [n.id, n]));
@@ -29,7 +42,7 @@ export function linkedCrates(metadata, start) {
     seen.add(id);
     for (const dep of nodes.get(id).deps) if (dep.dep_kinds.some((k) => k.kind === null)) queue.push(dep.pkg);
   }
-  return [...seen].map((id) => packages.get(id)).filter((p) => p.source || changed(p)).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  return [...seen].map((id) => packages.get(id)).filter((p) => p.source || changed(p)).sort(byNameThenVersion);
 }
 
 function textsIn(folder) {
