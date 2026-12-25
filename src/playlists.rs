@@ -7,7 +7,7 @@
 
 use crate::protocol::{MAX_TRACKS, Release, ReleaseKind};
 use crate::spotify::{SpotifyFailure, base62_of, clean_text};
-use librespot_protocol::playlist4_external::{ListAttributes, SelectedListContent};
+use librespot_protocol::playlist4_external::{ListAttributes, MetaItem, SelectedListContent};
 use protobuf::Message;
 use std::collections::HashSet;
 
@@ -98,6 +98,17 @@ fn release(
     })
 }
 
+/// A followed playlist its owner removed or made private. Spotify still lists it, with a status or without the right to
+/// view it, and it would open to an error. Only an explicit answer counts, so a list with less detail keeps every playlist.
+fn unviewable(meta: &MetaItem) -> bool {
+    let gone = meta.has_status_code() && matches!(meta.status_code(), 403 | 404 | 410);
+    let hidden = meta
+        .capabilities
+        .as_ref()
+        .is_some_and(|can| can.has_can_view() && !can.can_view());
+    gone || hidden
+}
+
 /// One answer of the list of playlists: the playlists in it, and where the next answer starts.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Rootlist {
@@ -145,6 +156,10 @@ pub fn parse_rootlist(body: &[u8], from: usize) -> Result<Rootlist, SpotifyFailu
             out.incomplete = true;
             continue;
         };
+        // Left out, and the list is still whole: there is nothing of it to show.
+        if unviewable(meta) {
+            continue;
+        }
         let attributes = meta.attributes.get_or_default();
         match release(
             uri,
@@ -263,6 +278,39 @@ pub(crate) mod tests {
         list.set_length(length);
         list.contents = Some(contents).into();
         list.write_to_bytes().unwrap()
+    }
+
+    #[test]
+    fn a_followed_playlist_that_was_removed_or_made_private_is_left_out() {
+        use librespot_protocol::playlist_permission::Capabilities;
+        let uris: Vec<String> = (1..=5).map(playlist).collect();
+        let mut gone = meta("Gone", "someone", 3, &[]);
+        gone.set_status_code(404);
+        let mut private = meta("Private", "someone", 3, &[]);
+        let mut cannot = Capabilities::new();
+        cannot.set_can_view(false);
+        private.capabilities = Some(cannot).into();
+        let mut fine = meta("Fine", "nate", 3, &[]);
+        let mut can = Capabilities::new();
+        can.set_can_view(true);
+        fine.capabilities = Some(can).into();
+        fine.set_status_code(200);
+        let metas = vec![
+            meta("Plain", "nate", 1, &[]),
+            gone,
+            private,
+            fine,
+            meta("Last", "nate", 2, &[]),
+        ];
+        let list = parse_rootlist(&answer(&uris, metas, 5), 0).unwrap();
+        assert_eq!(
+            list.playlists
+                .iter()
+                .map(|p| p.title.as_str())
+                .collect::<Vec<_>>(),
+            ["Plain", "Fine", "Last"]
+        );
+        assert!(!list.incomplete, "nothing of them could be shown");
     }
 
     #[test]
