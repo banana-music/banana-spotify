@@ -513,7 +513,7 @@ impl<H: SpotifyHttp> SpotifyClient<H> {
     /// Searches songs the way Spotify's apps do, and through the Web API when Spotify does not take that query.
     pub fn search(&self, query: &str, access: &Access) -> Result<Vec<Track>, SpotifyFailure> {
         let trimmed = validate_query(query)?;
-        if !self.memory.search_refused(Instant::now()) {
+        if !self.memory.refused(Service::Search, Instant::now()) {
             let request = HttpRequest {
                 url: search::PATHFINDER_URL.to_owned(),
                 body: Some(search::request_body(trimmed)),
@@ -531,7 +531,7 @@ impl<H: SpotifyHttp> SpotifyClient<H> {
                         }
                     }
                     400 | 403 | 404 | 412 => {
-                        self.memory.refuse_search(Instant::now());
+                        self.memory.refuse(Service::Search, Instant::now());
                         break;
                     }
                     _ => return Err(SpotifyFailure::failed()),
@@ -590,15 +590,30 @@ impl<H: SpotifyHttp> SpotifyClient<H> {
     }
 
     /// The address of the wide picture at the top of the page of `uri`. A page goes out without one when Spotify has none or
-    /// does not say.
-    pub fn banner(&self, uri: &str, access: &Access) -> Option<String> {
+    /// does not say. Once Spotify does not take the query, it is left alone for a while. The kept page of `uri` gets the picture
+    /// too, so one that comes after the page went out is there the next time. `account` is as for [`Self::page`].
+    pub fn banner(&self, uri: &str, account: u64, access: &Access) -> Option<String> {
+        if self.memory.refused(Service::Banner, Instant::now()) {
+            return None;
+        }
         let request = HttpRequest {
             url: search::PATHFINDER_URL.to_owned(),
             body: Some(banner::request_body(uri)),
             content_type: JSON,
         };
         let response = self.ask(Service::Banner, &request, access).ok()?;
-        (response.status == 200).then(|| banner::parse(uri, &response.body))?
+        match response.status {
+            200 => {
+                let banner = banner::parse(uri, &response.body)?;
+                self.memory.add_banner(account, uri, &banner);
+                Some(banner)
+            }
+            400 | 403 | 404 | 412 => {
+                self.memory.refuse(Service::Banner, Instant::now());
+                None
+            }
+            _ => None,
+        }
     }
 
     /// One page of the account's liked songs, the handle of the page after it, and whether the list goes on past what the
@@ -1232,10 +1247,11 @@ impl Lookups {
             .flatten();
         let mut page = self.client.page(uri, self.account, &access)?;
         if let (Page::Artist { artist, .. }, Some(banner)) = (&mut page, banner) {
-            artist.banner_url = banner.recv_timeout(BANNER_GRACE).ok().flatten();
-            self.client
-                .memory
-                .keep(self.account, uri, &page, Instant::now());
+            // A later one still goes into the kept page: see [`SpotifyClient::banner`].
+            if let Ok(Some(url)) = banner.recv_timeout(BANNER_GRACE) {
+                self.client.memory.add_banner(self.account, uri, &url);
+                artist.banner_url = Some(url);
+            }
         }
         Ok(page)
     }
@@ -1247,9 +1263,10 @@ impl Lookups {
         }
         let (told, answer) = mpsc::channel();
         let (client, uri, access) = (self.client.clone(), uri.to_owned(), access.clone());
+        let account = self.account;
         thread::Builder::new()
             .name("artist-banner".into())
-            .spawn(move || told.send(client.banner(&uri, &access)))
+            .spawn(move || told.send(client.banner(&uri, account, &access)))
             .ok()?;
         Some(answer)
     }
@@ -2410,25 +2427,46 @@ mod tests {
             serde_json::json!([{"maxWidth": 2660,
                 "url": "https://i.scdn.co/image/ab6761860000eab1000000000000000000000000"}]),
         );
+        let picture = "https://i.scdn.co/image/ab6761860000eab1000000000000000000000000";
+        // Asked to be quiet, or told that Spotify does not take the query any more: no further request goes out for it, and
+        // the search and the pages go on.
+        for refusal in [
+            FakeHttp::default().then(500, "").limited(Some("60")),
+            FakeHttp::default().then(500, "").then(412, ""),
+        ] {
+            let http = refusal
+                .then(200, PATHFINDER_SONG)
+                .then(200, artist_answer(&[], &[]));
+            let client = SpotifyClient::new(http);
+            for _ in 0..4 {
+                assert_eq!(client.banner(ARTIST, 0, &access()), None);
+            }
+            assert_eq!(client.http.urls().len(), 2);
+            assert!(client.search("daft punk", &access()).is_ok());
+            assert!(client.page(ARTIST, 0, &access()).is_ok());
+            assert_eq!(client.http.urls().len(), 4);
+        }
+
+        // One that comes after the page went out is on the kept page the next time.
         let http = FakeHttp::default()
-            .then(200, found)
-            .then(412, "")
-            .limited(Some("60"))
-            .then(200, PATHFINDER_SONG)
-            .then(200, artist_answer(&[], &[]));
+            .then(200, artist_answer(&[], &[]))
+            .then(200, found);
         let client = SpotifyClient::new(http);
+        let banner = |page: Page| match page {
+            Page::Artist { artist, .. } => artist.banner_url,
+            Page::Album { .. } => panic!("an artist"),
+        };
+        assert_eq!(banner(client.page(ARTIST, 0, &access()).unwrap()), None);
         assert_eq!(
-            client.banner(ARTIST, &access()).as_deref(),
-            Some("https://i.scdn.co/image/ab6761860000eab1000000000000000000000000")
+            client.banner(ARTIST, 0, &access()).as_deref(),
+            Some(picture)
         );
-        assert_eq!(client.http.urls(), [search::PATHFINDER_URL]);
-        assert_eq!(client.banner(ARTIST, &access()), None);
-        assert_eq!(client.banner(ARTIST, &access()), None);
-        // Asked to be quiet: no request goes out for it now, and the search and the pages go on.
-        assert_eq!(client.banner(ARTIST, &access()), None);
-        assert!(client.search("daft punk", &access()).is_ok());
-        assert!(client.page(ARTIST, 0, &access()).is_ok());
-        assert_eq!(client.http.urls().len(), 5);
+        assert_eq!(client.http.urls()[1], search::PATHFINDER_URL);
+        assert_eq!(
+            banner(client.page(ARTIST, 0, &access()).unwrap()).as_deref(),
+            Some(picture)
+        );
+        assert_eq!(client.http.urls().len(), 2);
     }
 
     /// A waiting sign-in is shown until it ends, and signing out drops it.
