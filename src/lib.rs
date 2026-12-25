@@ -4,6 +4,7 @@
 //! This crate is standalone and shares no code with `banana-music/banana`. The stdio protocol mirrors
 //! `docs/addons.md` in the host repository and is verified against golden frames in tests.
 
+pub mod banner;
 pub mod free_account;
 pub mod library;
 pub mod memory;

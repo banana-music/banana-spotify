@@ -16,7 +16,7 @@ pub const MAX_CURSORS: usize = 1024;
 const PAGE_LIFE: Duration = Duration::from_secs(10 * 60);
 /// How long to be quiet after a 429 that names no time.
 const DEFAULT_QUIET: Duration = Duration::from_secs(30);
-/// How long the search query counts as unknown to Spotify once it said so.
+/// How long a stored query counts as unknown to Spotify once it said so.
 const REFUSED_LIFE: Duration = Duration::from_secs(10 * 60);
 
 /// The Spotify services the add-on asks. Each has a limit of its own.
@@ -25,6 +25,8 @@ pub enum Service {
     Search,
     Metadata,
     WebApi,
+    /// The wide picture of an artist's page, on the service that searches. A limit there must not stop the search.
+    Banner,
 }
 
 /// A loaded page.
@@ -46,8 +48,8 @@ struct Inner {
     account: u64,
     /// The pages by reference, the one used last at the end.
     pages: VecDeque<(String, Instant, Page)>,
-    quiet_until: [Option<Instant>; 3],
-    refused_until: Option<Instant>,
+    quiet_until: [Option<Instant>; 4],
+    refused_until: [Option<Instant>; 4],
     /// The places in lists that Banana holds a handle to, the newest at the end. Only the handle leaves the add-on.
     cursors: VecDeque<(String, Cursor)>,
     /// The songs of the playlists read last, by path, the newest at the end, so the next pages of one need no new download.
@@ -104,6 +106,19 @@ impl Memory {
             inner.pages.pop_front();
         }
         inner.pages.push_back((uri.to_owned(), now, page.clone()));
+    }
+
+    /// The wide picture of a kept artist page, which can come after the page went out. The page keeps its age.
+    pub fn add_banner(&self, account: u64, uri: &str, banner: &str) {
+        let mut inner = self.lock();
+        if inner.account != account {
+            return;
+        }
+        if let Some((_, _, Page::Artist { artist, .. })) =
+            inner.pages.iter_mut().find(|(kept, ..)| kept == uri)
+        {
+            artist.banner_url = Some(banner.to_owned());
+        }
     }
 
     /// The user signed out: every page goes, and so does every cursor handed out. Spotify's limits stay.
@@ -207,12 +222,13 @@ impl Memory {
     }
 
     /// Spotify refused the search query itself, so for a while the other way to search is the only one to try.
-    pub fn refuse_search(&self, now: Instant) {
-        self.lock().refused_until = Some(now + REFUSED_LIFE);
+    /// Spotify does not take the stored query of `service`.
+    pub fn refuse(&self, service: Service, now: Instant) {
+        self.lock().refused_until[service as usize] = Some(now + REFUSED_LIFE);
     }
 
-    pub fn search_refused(&self, now: Instant) -> bool {
-        self.lock().refused_until.is_some_and(|until| now < until)
+    pub fn refused(&self, service: Service, now: Instant) -> bool {
+        self.lock().refused_until[service as usize].is_some_and(|until| now < until)
     }
 }
 
@@ -227,6 +243,7 @@ mod tests {
                 name: name.into(),
                 permalink: String::new(),
                 avatar_url: None,
+                banner_url: None,
             },
             tracks: Vec::new(),
             releases: Vec::new(),
@@ -254,6 +271,36 @@ mod tests {
         // One that was still loading when the user signed out.
         memory.keep(account, "a", &page("a"), now);
         assert!(memory.page("a", now).is_none());
+    }
+
+    #[test]
+    fn a_wide_picture_that_comes_late_goes_into_the_kept_page_of_this_account_only() {
+        let (memory, now) = (Memory::default(), Instant::now());
+        let account = memory.account();
+        // Nothing kept yet: the page that is still loading takes the picture itself.
+        memory.add_banner(account, "a", "picture");
+        assert!(memory.page("a", now).is_none());
+        memory.keep(account, "a", &page("a"), now);
+        memory.keep(account, "b", &page("b"), now);
+        memory.add_banner(account, "a", "picture");
+        let Some(Page::Artist { artist, .. }) = memory.page("a", now) else {
+            panic!("kept");
+        };
+        assert_eq!(artist.banner_url.as_deref(), Some("picture"));
+        assert_eq!(memory.page("b", now), Some(page("b")));
+        assert!(
+            memory.page("a", now + PAGE_LIFE).is_none(),
+            "as old as before"
+        );
+
+        memory.sign_out();
+        memory.keep(memory.account(), "a", &page("a"), now);
+        memory.add_banner(account, "a", "picture");
+        assert_eq!(
+            memory.page("a", now),
+            Some(page("a")),
+            "asked for before the sign-out"
+        );
     }
 
     #[test]

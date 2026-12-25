@@ -50,6 +50,8 @@ pub struct Features {
     pub appears_on: bool,
     /// `reason` on a failed play.
     pub playback_reason: bool,
+    /// `bannerUrl` on the artist of an `artist` answer.
+    pub artist_banner: bool,
 }
 
 impl Features {
@@ -64,6 +66,7 @@ impl Features {
             release_date: has("releaseDate"),
             appears_on: has("appearsOn"),
             playback_reason: has("playbackReason"),
+            artist_banner: has("artistBanner"),
         }
     }
 }
@@ -222,6 +225,9 @@ pub struct Artist {
     pub permalink: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avatar_url: Option<String>,
+    /// The wide picture at the top of the artist's page. Needs `artist_banner` in [`Features`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub banner_url: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -402,10 +408,18 @@ impl AddonMessage {
         {
             *reason = None;
         }
-        if let Self::Artist { collections, .. } = &mut self
-            && !features.appears_on
+        if let Self::Artist {
+            artist,
+            collections,
+            ..
+        } = &mut self
         {
-            collections.retain(|one| !one.appears_on);
+            if !features.appears_on {
+                collections.retain(|one| !one.appears_on);
+            }
+            if !features.artist_banner {
+                artist.banner_url = None;
+            }
         }
         let (tracks, releases): (&mut [Track], &mut [Release]) = match &mut self {
             Self::Results { tracks, .. } | Self::ArtistTracks { tracks, .. } => (tracks, &mut []),
@@ -811,6 +825,7 @@ mod tests {
                 name: "Band".into(),
                 permalink: format!("https://open.spotify.com/artist/{id}"),
                 avatar_url: None,
+                banner_url: None,
             },
             tracks: Vec::new(),
             collections: vec![release],
@@ -831,6 +846,14 @@ mod tests {
         let all = Features::parse("artists other releaseDate");
         assert_eq!(with_guest.for_features(all), page);
         assert_eq!(page.clone().for_features(all), page);
+        // The wide picture too goes only to a Banana that names it.
+        let mut wide = page.clone();
+        if let AddonMessage::Artist { artist, .. } = &mut wide {
+            artist.banner_url = Some("https://i.scdn.co/image/ab6761860000eab1".into());
+        }
+        let banner = Features::parse("artists releaseDate artistBanner");
+        assert_eq!(wide.clone().for_features(banner), wide);
+        assert_eq!(wide.for_features(all), page);
         let sent = |features| {
             let frame = encode_frame(&page.clone().for_features(features)).unwrap();
             String::from_utf8(frame[4..].to_vec()).unwrap()
