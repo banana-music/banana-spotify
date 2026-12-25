@@ -645,7 +645,13 @@ impl<H: SpotifyHttp> SpotifyClient<H> {
         let url = Url::parse(&access.base_url)
             .and_then(|base| base.join(path))
             .map_err(|_| SpotifyFailure::failed())?;
-        let response = self.ask(Service::Metadata, &json_get(url.into()), access)?;
+        // The answer is read as protobuf, so it is asked for as protobuf, as librespot asks for playlists.
+        let request = HttpRequest {
+            url: url.into(),
+            body: None,
+            content_type: PROTOBUF,
+        };
+        let response = self.ask(Service::Metadata, &request, access)?;
         match response.status {
             200 => Ok(response.body),
             404 => Err(SpotifyFailure::not_found()),
@@ -950,15 +956,17 @@ pub(crate) fn joined_credits<'a>(
 }
 
 /// Characters that change how text around them is shown without showing themselves: direction overrides and isolates,
-/// zero-width spaces and joiners, the soft hyphen and the byte order mark. A name anyone can write (a playlist's) must not
-/// turn the text after it around in Banana, so they are left out.
+/// zero-width spaces, the soft hyphen and the byte order mark. A name anyone can write (a playlist's) must not turn the
+/// text after it around in Banana, so they are left out. The zero-width non-joiner and joiner (U+200C, U+200D) stay: they
+/// hold joined emoji together and are part of how Persian and Indic names are spelled.
 fn is_hidden_format(c: char) -> bool {
     matches!(
         c,
         '\u{00AD}'
             | '\u{061C}'
             | '\u{180E}'
-            | '\u{200B}'..='\u{200F}'
+            | '\u{200B}'
+            | '\u{200E}'..='\u{200F}'
             | '\u{202A}'..='\u{202E}'
             | '\u{2060}'..='\u{2064}'
             | '\u{2066}'..='\u{206F}'
@@ -1526,6 +1534,15 @@ mod tests {
         let urls = client.http.urls();
         assert!(urls[0].ends_with("/playlist/v2/user/nate/rootlist?decorate=revision,attributes,length,owner,capabilities,status_code&from=0&length=30"), "{}", urls[0]);
         assert!(urls[1].ends_with("&from=30&length=30"), "{}", urls[1]);
+        // The answer is read as protobuf, so it is asked for as protobuf (Accept), never as JSON.
+        assert!(
+            client
+                .http
+                .asked
+                .borrow()
+                .iter()
+                .all(|(request, _)| request.content_type == PROTOBUF && request.body.is_none())
+        );
         // A session that may play but not read the library says so.
         let refused = client
             .playlists(None, account, "nate", &access())
@@ -1647,6 +1664,11 @@ mod tests {
             Some("Road trips")
         );
         assert_eq!(clean_text("\u{200B}\u{202E}"), None, "nothing left to show");
+        // The joiners stay: a family emoji and a Persian word with a zero-width non-joiner keep their spelling.
+        let family = "Mix \u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
+        assert_eq!(clean_text(family).as_deref(), Some(family));
+        let persian = "\u{0645}\u{06CC}\u{200C}\u{062E}\u{0648}\u{0627}\u{0647}\u{0645}";
+        assert_eq!(clean_text(persian).as_deref(), Some(persian));
         assert_eq!(clean_text("Café: été").as_deref(), Some("Café: été"));
     }
 
