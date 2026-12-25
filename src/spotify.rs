@@ -736,7 +736,20 @@ impl<H: SpotifyHttp> SpotifyClient<H> {
             body: None,
             content_type: PROTOBUF,
         };
-        let response = self.ask(Service::Metadata, &request, access)?;
+        // The test build notes which list it was, the answer's number and its kind: never the path, a name or an id.
+        let call = if path.contains("/rootlist") {
+            "rootlist"
+        } else {
+            "playlist"
+        };
+        let response = match self.ask(Service::Metadata, &request, access) {
+            Ok(response) => response,
+            Err(failure) => {
+                note_history(call, 0, "no-answer");
+                return Err(failure);
+            }
+        };
+        note_history(call, response.status, body_kind(&response.body));
         match response.status {
             200 => Ok(response.body),
             404 => Err(SpotifyFailure::not_found()),
@@ -1106,6 +1119,24 @@ fn note_history(call: &str, status: u16, reason: &str) {
 }
 #[cfg(not(feature = "home-check"))]
 fn note_history(_call: &str, _status: u16, _reason: &str) {}
+
+/// In the test build only: what kind of answer the playlist service sent, as one word for the log. It answers whether
+/// Spotify sends the playlists as protobuf, which is how they are read.
+#[cfg(feature = "home-check")]
+fn body_kind(body: &[u8]) -> &'static str {
+    use librespot_protocol::playlist4_external::SelectedListContent;
+    use protobuf::Message;
+    match body.iter().find(|byte| !byte.is_ascii_whitespace()) {
+        None => "empty",
+        Some(b'{' | b'[') => "json",
+        Some(_) if SelectedListContent::parse_from_bytes(body).is_ok() => "protobuf",
+        Some(_) => "other",
+    }
+}
+#[cfg(not(feature = "home-check"))]
+fn body_kind(_body: &[u8]) -> &'static str {
+    ""
+}
 
 #[derive(Deserialize)]
 pub(crate) struct ApiImage {
