@@ -19,6 +19,7 @@ use librespot_playback::{
 use tokio::runtime::Handle;
 
 use crate::free_account;
+use crate::output::{self, OutputProblem};
 use crate::protocol::{AddonMessage, ErrorCode, FailReason, MAX_DURATION_MS, PlaybackState};
 use crate::spotify::parse_track_id;
 
@@ -161,8 +162,9 @@ impl PlayTracker {
     }
 
     /// The player cannot open the audio output and will not play anything. Returns the `failed` message for the play
-    /// that is waiting on it, if there is one; a play asked for later finds `is_broken` instead.
-    pub fn sink_failed(&mut self) -> Option<AddonMessage> {
+    /// that is waiting on it, with `reason` when it is known, if there is one; a play asked for later finds `is_broken`
+    /// instead.
+    pub fn sink_failed(&mut self, reason: Option<FailReason>) -> Option<AddonMessage> {
         self.broken = true;
         let id = self.current.take()?;
         Some(AddonMessage::Playback {
@@ -170,7 +172,7 @@ impl PlayTracker {
             state: PlaybackState::Failed,
             position_ms: 0,
             duration_ms: None,
-            reason: None,
+            reason,
         })
     }
 
@@ -322,12 +324,20 @@ impl Output {
         let on_sink = Arc::clone(&tracker);
         let on_sink_events = Arc::clone(&events);
         let player = Player::new(config, session, mixer.get_soft_volume(), move || {
-            // The `rodio` sink panics when there is no usable output device, and the player's thread ends with it. Say
-            // so before it does: otherwise the play would wait for Banana's answer limit with nothing to show.
+            // The `rodio` sink panics when there is no usable output device, and the player's thread ends with it. The
+            // output is tried before the player is made (`Playback::start`), so this is left for an output that went
+            // away or was taken in between. Say so before the thread ends: otherwise the play would wait for Banana's
+            // answer limit with nothing to show.
             match catch_unwind(AssertUnwindSafe(|| backend(None, AudioFormat::default()))) {
                 Ok(sink) => sink,
                 Err(panic) => {
-                    let message = lock(&on_sink).sink_failed();
+                    let text = panic
+                        .downcast_ref::<String>()
+                        .map(String::as_str)
+                        .or_else(|| panic.downcast_ref::<&str>().copied())
+                        .unwrap_or_default();
+                    let reason = OutputProblem::from_text(text).reason();
+                    let message = lock(&on_sink).sink_failed(reason);
                     if let Some(message) = message {
                         on_sink_events(message);
                     }
@@ -404,6 +414,8 @@ pub struct Playback {
     percent: u8,
     output: Option<Output>,
     wanted: Option<Wanted>,
+    /// Tries the sound output before a player is made: [`output::check_default`], or a stand-in in tests.
+    check_output: fn() -> Result<(), OutputProblem>,
 }
 
 impl Playback {
@@ -413,6 +425,7 @@ impl Playback {
             percent: 100,
             output: None,
             wanted: None,
+            check_output: output::check_default,
         }
     }
 
@@ -458,6 +471,9 @@ impl Playback {
                 || lock(&output.tracker).is_broken()
         }) {
             self.stop_all();
+            if !self.output_ready(id) {
+                return Ok(());
+            }
             self.output = Some(Output::new(session, runtime, Arc::clone(&self.events))?);
         }
         let output = self.output.as_ref().ok_or(ErrorCode::Failed)?;
@@ -482,6 +498,24 @@ impl Playback {
             .player
             .load(wanted.uri, !wanted.paused, wanted.position_ms);
         Ok(())
+    }
+
+    /// Whether Windows' sound output takes a stream now, for a new player. When it doesn't, play `id` fails with the reason
+    /// and no player is kept, so the next play or Retry asks Windows again and finds the output the listener picked since.
+    fn output_ready(&mut self, id: u32) -> bool {
+        match (self.check_output)() {
+            Ok(()) => true,
+            Err(problem) => {
+                (self.events)(AddonMessage::Playback {
+                    id,
+                    state: PlaybackState::Failed,
+                    position_ms: 0,
+                    duration_ms: None,
+                    reason: problem.reason(),
+                });
+                false
+            }
+        }
     }
 
     /// The play that waits for its session, when `id` is that play.
@@ -690,19 +724,72 @@ mod tests {
         let mut tracker = PlayTracker::default();
         tracker.loaded(3);
         assert!(!tracker.is_broken());
-        assert_eq!(tracker.sink_failed(), said(3, PlaybackState::Failed, 0));
+        assert_eq!(tracker.sink_failed(None), said(3, PlaybackState::Failed, 0));
         assert!(tracker.is_broken());
         // It is said once: the play is over, and later events say nothing.
         assert_eq!(tracker.current(), None);
-        assert_eq!(tracker.sink_failed(), None);
+        assert_eq!(tracker.sink_failed(None), None);
         tracker.event(&numbered(1));
         assert_eq!(tracker.event(&playing(1, 0)), None);
     }
 
     #[test]
+    fn a_busy_or_missing_output_fails_the_play_with_its_reason_and_is_asked_again_next_time() {
+        let said = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&said);
+        let mut playback = Playback::new(Arc::new(move |message| {
+            seen.lock().unwrap().push(message);
+        }));
+        let failed = |id, reason| AddonMessage::Playback {
+            id,
+            state: PlaybackState::Failed,
+            position_ms: 0,
+            duration_ms: None,
+            reason,
+        };
+        playback.check_output = || Err(OutputProblem::Busy);
+        assert!(!playback.output_ready(1));
+        playback.check_output = || Err(OutputProblem::Missing);
+        assert!(!playback.output_ready(2));
+        playback.check_output = || Err(OutputProblem::Other);
+        assert!(!playback.output_ready(3));
+        // The listener picked another output: the next try finds it, and no player was kept from before.
+        playback.check_output = || Ok(());
+        assert!(playback.output_ready(4));
+        assert!(playback.output.is_none());
+        assert_eq!(
+            *said.lock().unwrap(),
+            vec![
+                failed(1, Some(FailReason::OutputBusy)),
+                failed(2, Some(FailReason::NoOutput)),
+                failed(3, None),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_sink_that_fails_on_a_busy_output_says_so() {
+        let mut tracker = PlayTracker::default();
+        tracker.loaded(6);
+        assert_eq!(
+            tracker.sink_failed(
+                OutputProblem::from_text("BackendSpecificError { description: \"0x8889000A\" }")
+                    .reason()
+            ),
+            Some(AddonMessage::Playback {
+                id: 6,
+                state: PlaybackState::Failed,
+                position_ms: 0,
+                duration_ms: None,
+                reason: Some(FailReason::OutputBusy),
+            })
+        );
+    }
+
+    #[test]
     fn a_player_that_broke_before_the_play_was_noted_leaves_the_answer_to_the_caller() {
         let mut tracker = PlayTracker::default();
-        assert_eq!(tracker.sink_failed(), None);
+        assert_eq!(tracker.sink_failed(None), None);
         tracker.loaded(5);
         assert!(tracker.is_broken());
     }

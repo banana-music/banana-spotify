@@ -8,6 +8,7 @@ pub mod banner;
 pub mod free_account;
 pub mod library;
 pub mod memory;
+pub mod output;
 pub mod pages;
 pub mod playback;
 pub mod playlists;
