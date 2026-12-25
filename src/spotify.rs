@@ -538,19 +538,16 @@ impl<H: SpotifyHttp> SpotifyClient<H> {
         }
     }
 
+    /// The song a Spotify link names, from the metadata service, like liked songs. The Web API answers this session's
+    /// token with 429 from the first request. A song that did not come, or that cannot play in the listener's country,
+    /// is `notFound`.
     pub fn resolve(&self, input: &str, access: &Access) -> Result<Vec<Track>, SpotifyFailure> {
         let track_id = parse_track_id(input).ok_or_else(SpotifyFailure::unsupported)?;
-        let url = format!("https://api.spotify.com/v1/tracks/{track_id}");
-        let response = self.ask(Service::WebApi, &json_get(url), access)?;
-        match response.status {
-            200 => {
-                let track =
-                    parse_track_response(&response.body)?.ok_or_else(SpotifyFailure::not_found)?;
-                Ok(vec![track])
-            }
-            404 => Err(SpotifyFailure::not_found()),
-            _ => Err(SpotifyFailure::failed()),
+        let songs = self.songs(&[format!("spotify:track:{track_id}")], access)?;
+        if songs.is_empty() {
+            return Err(SpotifyFailure::not_found());
         }
+        Ok(songs)
     }
 
     /// The page of `spotify:artist:<id>` or `spotify:album:<id>`: one request for the page itself, and one for all its
@@ -878,13 +875,6 @@ pub fn parse_search_response(body: &[u8]) -> Result<Vec<Track>, SpotifyFailure> 
     Ok(tracks)
 }
 
-/// Parses a Spotify `/v1/tracks/{id}` JSON body into a single Banana `Track`, or `Ok(None)` when
-/// required fields are missing or invalid.
-pub fn parse_track_response(body: &[u8]) -> Result<Option<Track>, SpotifyFailure> {
-    let item: ApiTrack = serde_json::from_slice(body).map_err(|_| SpotifyFailure::failed())?;
-    Ok(map_api_track(item))
-}
-
 fn map_api_track(item: ApiTrack) -> Option<Track> {
     if item.is_local {
         return None;
@@ -1095,7 +1085,10 @@ impl Lookups {
     }
 
     pub fn resolve(&self, url: &str) -> Result<Vec<Track>, SpotifyFailure> {
-        self.client.resolve(url, &self.access(false)?)
+        self.client
+            .memory
+            .may_ask(Service::Metadata, Instant::now())?;
+        self.client.resolve(url, &self.access(true)?)
     }
 
     pub fn page(&self, uri: &str) -> Result<Page, SpotifyFailure> {
@@ -1938,25 +1931,31 @@ mod tests {
     }
 
     #[test]
-    fn resolve_validates_links_and_maps_http_errors() {
-        let id = "4cOdK2wGLETKBW3PvgPWqT";
+    fn a_song_link_is_read_from_the_metadata_service_and_never_the_web_api() {
+        use crate::pages::tests::album_songs_answer;
+        use librespot_protocol::extended_metadata::BatchedExtensionResponse;
+        use protobuf::Message;
+        let id = "0000000000000000000001";
+        let nothing = BatchedExtensionResponse::default()
+            .write_to_bytes()
+            .unwrap();
         let http = FakeHttp::default()
-            .then(
-                200,
-                format!(r#"{{"id":"{id}","name":"Track","artists":[{{"name":"Artist"}}],"duration_ms":180000}}"#),
-            )
+            .then(200, album_songs_answer())
+            // The song did not come, or cannot play in the listener's country.
+            .then(200, nothing)
             .then(404, "")
             .then(500, "")
             .with(Err(SpotifyFailure::offline()));
         let client = SpotifyClient::new(http);
         let link = format!("https://open.spotify.com/track/{id}?si=xyz");
         let resolved = client.resolve(&link, &access()).unwrap();
+        assert_eq!(resolved.len(), 1);
         assert_eq!(resolved[0].id, format!("spotify:track:{id}"));
-        assert_eq!(
-            client.http.urls(),
-            [format!("https://api.spotify.com/v1/tracks/{id}")]
-        );
+        assert_eq!(resolved[0].title, "Two");
+        let urls = client.http.urls();
+        assert!(urls[0].contains("/extended-metadata/"), "{}", urls[0]);
         for expected in [
+            SpotifyFailure::not_found(),
             SpotifyFailure::not_found(),
             SpotifyFailure::failed(),
             SpotifyFailure::offline(),
@@ -1968,6 +1967,13 @@ mod tests {
             client.resolve(&playlist, &access()),
             Err(SpotifyFailure::unsupported())
         );
+        let urls = client.http.urls();
+        assert_eq!(
+            urls.len(),
+            5,
+            "nothing is asked for a link that is not a song"
+        );
+        assert!(urls.iter().all(|url| !url.contains("api.spotify.com")));
     }
 
     #[test]
