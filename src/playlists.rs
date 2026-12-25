@@ -190,18 +190,26 @@ pub fn parse_playlist(body: &[u8], uri: &str) -> Result<Playlist, SpotifyFailure
         .take(MAX_ITEMS)
         .map(str::to_owned)
         .collect();
+    let listed = usize::try_from(list.length()).unwrap_or(0);
+    let incomplete = contents.truncated() || contents.items.len() < listed;
+    // The count is of the songs, once the whole list is here: episodes, local files and repeats don't count. Of a longer
+    // list only Spotify's own count is known.
+    let count = if incomplete {
+        list.length()
+    } else {
+        i32::try_from(tracks.len()).unwrap_or(i32::MAX)
+    };
     let release = release(
         uri,
         attributes.name(),
         list.owner_username(),
         picture(attributes),
-        list.length(),
+        count,
     )
     .ok_or_else(SpotifyFailure::not_found)?;
-    let listed = usize::try_from(list.length()).unwrap_or(0);
     Ok(Playlist {
         release,
-        incomplete: contents.truncated() || contents.items.len() < listed,
+        incomplete,
         tracks,
     })
 }
@@ -431,7 +439,11 @@ pub(crate) mod tests {
         assert_eq!(found.tracks, [song(1), song(3)]);
         assert_eq!(found.release.title, "Drive");
         assert_eq!(found.release.artist, "spotify");
-        assert_eq!(found.release.track_count, Some(5));
+        assert_eq!(
+            found.release.track_count,
+            Some(2),
+            "the episode, the local file and the repeat don't count"
+        );
         assert_eq!(
             found.release.artwork_url, None,
             "a mosaic is not downloaded"

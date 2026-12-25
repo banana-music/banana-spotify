@@ -63,7 +63,7 @@ fn hello_account_search_resolve_and_shutdown_round_trip_cleanly() {
         r#"{"type":"account","id":1,"signedIn":false,"needs":"premium"}"#
     );
 
-    // Signing in asks Spotify for a code, so it is not exercised offline. Playing without an account fails at once.
+    // Signing in asks Spotify for a code, so it is not exercised offline. Playing without an account says so at once.
     send(&mut stdin, r#"{"type":"volume","id":2,"percent":50}"#);
     send(
         &mut stdin,
@@ -71,7 +71,7 @@ fn hello_account_search_resolve_and_shutdown_round_trip_cleanly() {
     );
     assert_eq!(
         recv(&mut stdout),
-        r#"{"type":"error","id":2,"code":"failed"}"#
+        r#"{"type":"error","id":2,"code":"signedOut"}"#
     );
     // Controls for a play that never started say nothing.
     send(&mut stdin, r#"{"type":"pause","id":2}"#);
@@ -102,11 +102,11 @@ fn hello_account_search_resolve_and_shutdown_round_trip_cleanly() {
         r#"{"type":"error","id":5,"code":"unsupported"}"#
     );
 
-    // Valid requests when signed out fail cleanly without panicking or hanging.
+    // Valid requests when signed out say so, without panicking or hanging.
     send(&mut stdin, r#"{"type":"search","id":6,"query":"test"}"#);
     assert_eq!(
         recv(&mut stdout),
-        r#"{"type":"error","id":6,"code":"failed"}"#
+        r#"{"type":"error","id":6,"code":"signedOut"}"#
     );
 
     send(
@@ -115,7 +115,7 @@ fn hello_account_search_resolve_and_shutdown_round_trip_cleanly() {
     );
     assert_eq!(
         recv(&mut stdout),
-        r#"{"type":"error","id":7,"code":"failed"}"#
+        r#"{"type":"error","id":7,"code":"signedOut"}"#
     );
 
     // Pages: only Spotify's own references are taken, and signed out there is nothing to ask with.
@@ -137,13 +137,13 @@ fn hello_account_search_resolve_and_shutdown_round_trip_cleanly() {
             11,
             "artist",
             "spotify:artist:0OdUWJ0sBjDrqHygGUXeCF",
-            "failed",
+            "signedOut",
         ),
         (
             12,
             "collection",
             "spotify:album:4aawyAB9vmqN3uQ7FjRGTy",
-            "failed",
+            "signedOut",
         ),
     ] {
         send(
