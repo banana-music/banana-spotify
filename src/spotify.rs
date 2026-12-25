@@ -597,17 +597,16 @@ impl<H: SpotifyHttp> SpotifyClient<H> {
                 (place.path, place.skip)
             }
         };
-        let url = Url::parse(&access.base_url)
-            .and_then(|base| base.join(&path))
-            .map_err(|_| SpotifyFailure::failed())?;
-        let response = self.ask(Service::Metadata, &json_get(url.into()), access)?;
-        let listing = match response.status {
-            200 => library::parse(&response.body)?,
-            // An account that never liked a song may have no list at all.
-            404 => library::Listing::default(),
-            // The session may play but not read the account's library.
-            401 | 403 => return Err(SpotifyFailure::unsupported()),
-            _ => return Err(SpotifyFailure::failed()),
+        // The first page reads the list again; the pages after it come from the answer kept then, while it is young.
+        let kept = cursor.and_then(|_| self.memory.kept_likes(&path, Instant::now()));
+        let listing = match kept {
+            Some(listing) => listing,
+            None => {
+                let listing = Arc::new(self.likes_answer(&path, cursor.is_none(), access)?);
+                self.memory
+                    .keep_likes(account, &path, Arc::clone(&listing), Instant::now());
+                listing
+            }
         };
         let (uris, next, unreachable) = library::cut(&listing, account, &path, skip);
         // The place stays here; Banana gets a handle for it. Without one the list cannot go on, and says so.
@@ -622,6 +621,32 @@ impl<H: SpotifyHttp> SpotifyClient<H> {
             pages::liked(&uris, &self.metadata(&uris, access)?, access)
         };
         Ok((tracks, next, unreachable))
+    }
+
+    /// One answer of the account's liked songs, at `path`.
+    fn likes_answer(
+        &self,
+        path: &str,
+        first: bool,
+        access: &Access,
+    ) -> Result<library::Listing, SpotifyFailure> {
+        let url = Url::parse(&access.base_url)
+            .and_then(|base| base.join(path))
+            .map_err(|_| SpotifyFailure::failed())?;
+        let response = self.ask(Service::Metadata, &json_get(url.into()), access)?;
+        match response.status {
+            200 => library::parse(&response.body),
+            // An account that never liked a song may have no list at all.
+            404 if first => Ok(library::Listing::default()),
+            // A next answer that is gone: the list ends here, and says it is not whole.
+            404 => Ok(library::Listing {
+                unreachable: true,
+                ..library::Listing::default()
+            }),
+            // The session may play but not read the account's library.
+            401 | 403 => Err(SpotifyFailure::unsupported()),
+            _ => Err(SpotifyFailure::failed()),
+        }
     }
 
     /// The place a handle names, when it is one of this sign-in's and `fits` its path. A handle that does not is answered
@@ -1703,16 +1728,14 @@ mod tests {
             .write_to_bytes()
             .unwrap();
         let http = FakeHttp::default()
-            .then(200, context.clone())
+            .then(200, context)
             .then(200, nothing.clone())
-            // Page 2: the list fails, then its details fail, then Spotify asks to wait, then it comes, twice.
+            // Page 2 comes from the list read for page 1. Its details fail twice, then Spotify asks to wait, then they
+            // come, twice.
             .with(Err(SpotifyFailure::offline()))
-            .then(200, context.clone())
             .then(500, "")
             .limited(Some("1"))
-            .then(200, context.clone())
             .then(200, nothing.clone())
-            .then(200, context)
             .then(200, nothing);
         let client = SpotifyClient::new(http);
         let account = client.memory.account();
@@ -1722,7 +1745,7 @@ mod tests {
         let code = |result: Result<_, SpotifyFailure>| result.map(|_| ()).unwrap_err().code;
         let page2 = || client.likes(Some(&handle), account, "nate", &access());
         assert_eq!(code(page2()), ErrorCode::Offline);
-        assert_eq!(code(page2()), ErrorCode::Failed, "the details failed");
+        assert_eq!(code(page2()), ErrorCode::Failed);
         assert_eq!(code(page2()), ErrorCode::RateLimited);
         // Spotify said to wait a second; the handle is still good afterwards.
         client
@@ -1738,11 +1761,79 @@ mod tests {
         assert_eq!(code(made_up), ErrorCode::NotFound);
         client.memory.sign_out();
         assert_eq!(code(page2()), ErrorCode::NotFound, "nor after a sign-out");
+        let urls = client.http.urls();
         assert_eq!(
-            client.http.urls().len(),
-            10,
-            "nothing is asked for a handle that names nothing"
+            urls.len(),
+            7,
+            "the list is read once, and nothing is asked for a handle that names nothing"
         );
+        assert!(
+            urls[1..]
+                .iter()
+                .all(|url| url.contains("/extended-metadata/"))
+        );
+    }
+
+    #[test]
+    fn liked_songs_are_downloaded_once_for_all_their_pages() {
+        use librespot_protocol::extended_metadata::{
+            BatchedEntityRequest, BatchedExtensionResponse,
+        };
+        use protobuf::Message;
+        let songs: Vec<String> = (1..=70)
+            .map(|n| format!(r#"{{"uri":"spotify:track:{n:0>22}"}}"#))
+            .collect();
+        let context = format!(
+            r#"{{"pages":[{{"tracks":[{}],"next_page_url":"hm://context-resolve/v1/p/2"}}]}}"#,
+            songs.join(",")
+        );
+        let nothing = BatchedExtensionResponse::default()
+            .write_to_bytes()
+            .unwrap();
+        let http = FakeHttp::default()
+            .then(200, context.clone())
+            .then(200, nothing.clone())
+            .then(200, nothing.clone())
+            .then(200, nothing.clone())
+            // The next answer is gone by the time it is asked for.
+            .then(404, "")
+            // Opening the list again reads it again.
+            .then(200, context)
+            .then(200, nothing);
+        let client = SpotifyClient::new(http);
+        let account = client.memory.account();
+        let likes =
+            |cursor: Option<&str>| client.likes(cursor, account, "nate", &access()).unwrap();
+        let (_, next, incomplete) = likes(None);
+        assert!(!incomplete);
+        let (_, next, _) = likes(next.as_deref());
+        let (_, next, incomplete) = likes(next.as_deref());
+        assert!(!incomplete);
+        assert!(next.is_some(), "the next answer");
+        let (songs, next, incomplete) = likes(next.as_deref());
+        assert!(songs.is_empty() && next.is_none());
+        assert!(incomplete, "a list that cannot be read to the end says so");
+        likes(None);
+        let urls = client.http.urls();
+        let collection = "/context-resolve/v1/spotify:user:nate:collection";
+        assert_eq!(urls.len(), 7, "{urls:?}");
+        assert!(urls[0].ends_with(collection), "{}", urls[0]);
+        assert!(
+            urls[1..4]
+                .iter()
+                .all(|url| url.contains("/extended-metadata/"))
+        );
+        assert!(urls[4].ends_with("/context-resolve/v1/p/2"), "{}", urls[4]);
+        assert!(urls[5].ends_with(collection), "{}", urls[5]);
+        // Thirty songs' details at a time, the last ten on their own.
+        let asked = client.http.asked.borrow();
+        let details = |i: usize| {
+            BatchedEntityRequest::parse_from_bytes(asked[i].0.body.as_ref().unwrap())
+                .unwrap()
+                .entity_request
+                .len()
+        };
+        assert_eq!((details(1), details(2), details(3)), (30, 30, 10));
     }
 
     const PATHFINDER_SONG: &str = r#"{"data":{"searchV2":{"tracksV2":{"items":[{"item":{"data":{
