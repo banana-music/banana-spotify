@@ -36,6 +36,8 @@ use crate::search;
 
 /// Environment variable set by Banana pointing to this add-on's writable AppContainer directory.
 pub const DATA_DIR_ENV: &str = "BANANA_ADDON_DATA";
+/// The proxy Banana goes through, set by Banana when there is one the sandbox can reach.
+const PROXY_ENV: &str = "HTTPS_PROXY";
 const CREDENTIALS_SUBDIR: &str = "credentials";
 const AUDIO_SUBDIR: &str = "audio";
 const TEMP_SUBDIR: &str = "temp";
@@ -122,6 +124,16 @@ impl SpotifyFailure {
     }
 }
 
+/// `value` as a proxy `librespot` can use: plain HTTP, and no user name or password.
+fn http_proxy(value: &str) -> Option<Url> {
+    let url = Url::parse(value).ok()?;
+    let usable = url.scheme() == "http"
+        && url.has_host()
+        && url.username().is_empty()
+        && url.password().is_none();
+    usable.then_some(url)
+}
+
 /// Paths owned by this add-on inside `BANANA_ADDON_DATA`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AddonPaths {
@@ -151,10 +163,15 @@ impl AddonPaths {
         })
     }
 
-    /// The session settings for this add-on: `librespot`'s defaults with the temp folder inside `BANANA_ADDON_DATA`.
+    /// The session settings for this add-on: `librespot`'s defaults with the temp folder inside `BANANA_ADDON_DATA`, and
+    /// the proxy Banana goes through. `librespot` reads no proxy by itself.
     pub fn session_config(&self) -> SessionConfig {
         SessionConfig {
             tmp_dir: self.temp_dir.clone(),
+            proxy: std::env::var(PROXY_ENV)
+                .ok()
+                .as_deref()
+                .and_then(http_proxy),
             ..SessionConfig::default()
         }
     }
@@ -382,6 +399,7 @@ impl RealSpotifyHttp {
     pub fn new(handle: tokio::runtime::Handle) -> Result<Self, SpotifyFailure> {
         let client = reqwest::Client::builder()
             .https_only(true)
+            .min_tls_version(reqwest::tls::Version::TLS_1_2)
             .timeout(HTTP_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
             .build()
@@ -1102,6 +1120,40 @@ async fn connect(
     Ok(())
 }
 
+/// Whether a session that failed through the proxy is tried once more without it. Not when Spotify answered through the
+/// proxy that it doesn't take the sign-in: a network that lets nothing out past the proxy would turn that answer into
+/// "offline", and the refused sign-in would never be forgotten. And not for an account without Premium.
+fn try_without_proxy(failure: &SpotifyFailure, free_account: bool) -> bool {
+    failure.code != ErrorCode::SignedOut && !free_account
+}
+
+/// A new connected session. Many proxies pass web pages only, and music needs a connection of its own kind, so when it
+/// fails through the proxy it is tried once more without.
+async fn open_session(
+    config: SessionConfig,
+    cache: Cache,
+    credentials: Credentials,
+    store: bool,
+) -> Result<Session, SpotifyFailure> {
+    if config.proxy.is_some() {
+        let session = Session::new(config.clone(), Some(cache.clone()));
+        let Err(failure) = connect(&session, credentials.clone(), store).await else {
+            return Ok(session);
+        };
+        session.shutdown();
+        if !try_without_proxy(&failure, free_account::seen()) {
+            return Err(failure);
+        }
+    }
+    let direct = SessionConfig {
+        proxy: None,
+        ..config
+    };
+    let session = Session::new(direct, Some(cache));
+    connect(&session, credentials, store).await?;
+    Ok(session)
+}
+
 /// The reasons a login names when Spotify no longer takes the sign-in itself: it was revoked, or the password changed.
 const REFUSED_SIGN_IN: [&str; 2] = ["Bad credentials", "Could not validate credentials"];
 
@@ -1334,10 +1386,8 @@ impl SpotifyRuntime {
         let code = Some(auth.user_code().to_owned()).filter(|code| is_user_code(code));
         let task = self.rt.spawn(async move {
             let token = oauth.poll_for_token_async(&auth).await.ok()?;
-            let session = Session::new(config, Some(cache));
             let credentials = Credentials::with_access_token(token.access_token);
-            connect(&session, credentials, true).await.ok()?;
-            Some(session)
+            open_session(config, cache, credentials, true).await.ok()
         });
         self.pending = Some(PendingSignIn {
             url: url.clone(),
@@ -1451,16 +1501,13 @@ impl SpotifyRuntime {
             .ok_or_else(SpotifyFailure::signed_out)?;
         let cache = self.cache()?;
         let config = self.session_config()?;
-        // `Session::new` needs the runtime to be current.
-        let session = {
-            let _runtime = self.rt.enter();
-            Session::new(config, Some(cache))
-        };
-        let connected = self.rt.block_on(connect(&session, credentials, false));
+        let connected = self
+            .rt
+            .block_on(open_session(config, cache, credentials, false));
         if self.drop_free_account() {
             return Err(SpotifyFailure::failed());
         }
-        connected.map_err(|failure| self.reconnect_failed(failure))?;
+        let session = connected.map_err(|failure| self.reconnect_failed(failure))?;
         self.replace_session(session.clone());
         Ok(session)
     }
@@ -1901,6 +1948,25 @@ mod tests {
     }
 
     #[test]
+    fn only_a_plain_http_proxy_without_a_password_is_used() {
+        let used = |value| http_proxy(value).map(String::from);
+        assert_eq!(
+            used("http://proxy.example:3128").as_deref(),
+            Some("http://proxy.example:3128/")
+        );
+        for other in [
+            "",
+            "proxy.example:3128",
+            "https://proxy.example:3128",
+            "socks5://proxy.example:1080",
+            "http://someone:secret@proxy.example:3128",
+            "http://someone@proxy.example:3128",
+        ] {
+            assert_eq!(used(other), None, "{other}");
+        }
+    }
+
+    #[test]
     fn rodio_audio_backend_is_registered() {
         assert!(audio_backend_available());
     }
@@ -1926,6 +1992,19 @@ mod tests {
         assert!(!sign_in_refused(&LibrespotError::unavailable(login(
             "Bad credentials"
         ))));
+    }
+
+    #[test]
+    fn a_refused_sign_in_is_not_tried_again_without_the_proxy() {
+        for again in [
+            SpotifyFailure::offline(),
+            SpotifyFailure::failed(),
+            SpotifyFailure::rate_limited(None),
+        ] {
+            assert!(try_without_proxy(&again, false), "{again:?}");
+            assert!(!try_without_proxy(&again, true), "{again:?}");
+        }
+        assert!(!try_without_proxy(&SpotifyFailure::signed_out(), false));
     }
 
     #[test]

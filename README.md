@@ -70,9 +70,15 @@ Results map to Banana's `Track` contract: tracks without a valid 22-character ba
 
 `src/playback.rs` drives a `librespot` player with the `rodio` sink and `SoftMixer`. `playback` messages report `playing`, `paused`, `ended` or `failed` with `positionMs` once a second, and carry the id of the play they belong to.
 
+## Connections
+
+Windows does the TLS and judges the certificates (`native-tls`), so the add-on works behind a virus scanner or a work network that reads HTTPS, as long as Windows trusts its certificate.
+
+Banana passes the proxy it goes through as `HTTPS_PROXY`. The web requests use it, and so does `librespot`, for a plain `http://` proxy without a password. Spotify's own connection for the account and playback isn't HTTPS, so some proxies refuse it. Then the add-on connects once more without the proxy.
+
 ## Spike findings (2026-12-21)
 
-- `librespot 0.8.0` from crates.io does not compile on a fresh lockfile (`vergen 9.1.0` and `vergen-lib` mismatch). Pinned `librespot` `dev` at commit `15e02e86c72d96dd39d548e3749f00abe39ffdde` compiles cleanly on Windows x64 (Rust 1.97.1) using only `librespot-core`, `librespot-oauth`, and `librespot-playback` with `rustls-tls-webpki-roots` and `rodio-backend`, and without Connect or discovery crates.
+- `librespot 0.8.0` from crates.io does not compile on a fresh lockfile (`vergen 9.1.0` and `vergen-lib` mismatch). Pinned `librespot` `dev` at commit `15e02e86c72d96dd39d548e3749f00abe39ffdde` compiles cleanly on Windows x64 (Rust 1.97.1) using only `librespot-core`, `librespot-oauth`, and `librespot-playback` with `rustls-tls-webpki-roots` (since replaced, see Connections) and `rodio-backend`, and without Connect or discovery crates.
 - Normal-process Windows audio works with `rodio 0.21.1` on `cpal 0.16.0` / WASAPI (tested with a 120 ms 440 Hz tone). Inside an AppContainer, `cpal 0.16.0` as released ends the process when the sound thread starts, so `vendor/cpal` carries a one-line fix (see `vendor/README.md`).
 - Anonymous Spotify web tokens are blocked (`open.spotify.com/get_access_token` returns 403, `open.spotify.com/api/token` returns 400, and `oembed` omits the artist name). Signed-in `librespot` `login5` tokens avoid developer keys.
 
