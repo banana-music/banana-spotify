@@ -20,7 +20,10 @@ const MAX_PER_ANSWER: usize = 20_000;
 #[derive(Deserialize)]
 struct Context {
     #[serde(default)]
-    pages: Vec<ContextPage>,
+    pages: Option<Vec<ContextPage>>,
+    /// A next answer may be one page on its own, not in `pages`.
+    #[serde(flatten)]
+    page: ContextPage,
 }
 
 #[derive(Deserialize)]
@@ -81,33 +84,50 @@ fn service_path(raw: &str) -> Option<String> {
 }
 
 /// The songs of one answer. Episodes, local files and anything that is not a Spotify track are left out, and so is a
-/// second copy of a song.
+/// second copy of a song. An answer of another shape, or with more songs than one answer may hold, says the list goes on
+/// where this add-on does not reach.
 pub fn parse(body: &[u8]) -> Result<Listing, SpotifyFailure> {
     let context: Context = serde_json::from_slice(body).map_err(|_| SpotifyFailure::failed())?;
+    let bare = &context.page;
+    let pages = match &context.pages {
+        Some(pages) => pages.as_slice(),
+        None if !bare.tracks.is_empty()
+            || bare.next_page_url.is_some()
+            || bare.page_url.is_some() =>
+        {
+            std::slice::from_ref(bare)
+        }
+        None => {
+            return Ok(Listing {
+                unreachable: true,
+                ..Listing::default()
+            });
+        }
+    };
     let mut seen = HashSet::new();
     let mut listing = Listing::default();
-    for page in &context.pages {
+    'pages: for page in pages {
         for track in &page.tracks {
             let Some(uri) = track.uri.as_deref() else {
                 continue;
             };
-            if base62_of(uri, "track").is_some()
-                && listing.tracks.len() < MAX_PER_ANSWER
-                && seen.insert(uri)
-            {
-                listing.tracks.push(uri.to_owned());
+            if base62_of(uri, "track").is_none() || !seen.insert(uri) {
+                continue;
             }
+            if listing.tracks.len() == MAX_PER_ANSWER {
+                listing.unreachable = true;
+                break 'pages;
+            }
+            listing.tracks.push(uri.to_owned());
         }
     }
     // The next answer: the last page that names one, or else a page that came without its songs.
-    let next = context
-        .pages
+    let next = pages
         .iter()
         .rev()
         .find_map(|page| page.next_page_url.as_deref().filter(|url| !url.is_empty()))
         .or_else(|| {
-            context
-                .pages
+            pages
                 .iter()
                 .filter(|page| page.tracks.is_empty())
                 .find_map(|page| page.page_url.as_deref().filter(|url| !url.is_empty()))
@@ -226,6 +246,33 @@ mod tests {
     }
 
     #[test]
+    fn a_next_answer_may_be_one_page_and_an_answer_of_no_known_shape_says_so() {
+        let bare = br#"{"tracks":[{"uri":"spotify:track:0000000000000000000004"}],
+            "next_page_url":"hm://context-resolve/v1/p/3"}"#;
+        let listing = parse(bare).unwrap();
+        assert_eq!(listing.tracks, [song(4)]);
+        assert_eq!(listing.next.as_deref(), Some("/context-resolve/v1/p/3"));
+        assert!(!listing.unreachable);
+        for odd in [
+            &br#"{"uri":"spotify:user:nate:collection"}"#[..],
+            &b"{}"[..],
+        ] {
+            let listing = parse(odd).unwrap();
+            assert!(listing.tracks.is_empty() && listing.unreachable);
+        }
+    }
+
+    #[test]
+    fn songs_past_what_one_answer_may_hold_make_the_list_incomplete() {
+        let songs: Vec<String> = (1..=MAX_PER_ANSWER + 1).map(song).collect();
+        let listing = parse(&answer(&songs, "")).unwrap();
+        assert_eq!(listing.tracks.len(), MAX_PER_ANSWER);
+        assert!(listing.unreachable);
+        let full = parse(&answer(&songs[..MAX_PER_ANSWER], "")).unwrap();
+        assert!(!full.unreachable, "exactly as many is the whole list");
+    }
+
+    #[test]
     fn a_next_answer_elsewhere_is_not_followed() {
         for bad in [
             "https://evil.test/x",
@@ -300,13 +347,20 @@ mod tests {
         assert_eq!(memory.cursor(&handle), Some(place(0)), "again");
         let other = memory.hand_out(place(0)).unwrap();
         assert_ne!(other, handle);
+        // Its last digit changed: to `1` when it already ends in `0`, so the handle really is another one.
+        let last = if other.ends_with('0') { '1' } else { '0' };
         assert_eq!(
-            memory.cursor(&format!("{}0", &other[..31])),
+            memory.cursor(&format!("{}{last}", &other[..31])),
             None,
             "a changed handle names nothing"
         );
         let oldest = memory.hand_out(place(0)).unwrap();
-        for _ in 0..64 {
+        // Five whole playlists of 40 pages each read meanwhile: the place is still known.
+        for _ in 0..200 {
+            memory.hand_out(place(0)).unwrap();
+        }
+        assert_eq!(memory.cursor(&oldest), Some(place(0)), "after a few Plays");
+        for _ in 200..crate::memory::MAX_CURSORS {
             memory.hand_out(place(0)).unwrap();
         }
         assert_eq!(memory.cursor(&oldest), None, "pushed out by newer ones");

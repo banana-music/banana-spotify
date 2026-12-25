@@ -59,9 +59,9 @@ Every request uses the signed-in `librespot` session's `login5` bearer token (`S
 | The wide picture of an artist page | The `queryArtistOverview` query on `api-partner.spotify.com/pathfinder`, beside the page and only for a Banana that names `artistBanner`. A page that is ready waits at most 0.6 seconds for it and otherwise goes out without one. |
 | Liked songs | The context `spotify:user:<name>:collection` from `context-resolve` on the session's access point, as librespot's `SpClient::get_context` names it, then the songs' details from the metadata service. Pages of 30. The place in the list stays in the add-on's memory; Banana gets only a random handle for it, which works again after a failed page and not after a sign-out. A next answer is followed only on `/context-resolve/v1/` and `/collection/v1/`. |
 | Playlists | The account's list from `/playlist/v2/user/<name>/rootlist` and a playlist from `/playlist/v2/playlist/<id>` on the session's access point, the requests librespot's `SpClient::get_rootlist` and `SpClient::get_playlist` make, then the songs' details from the metadata service. The list comes 30 at a time and a playlist's songs 50 at a time, each next page by a random handle as for liked songs. Folders are left out, and a playlist's picture is passed on only when it is on `i.scdn.co`. |
-| Links | `api.spotify.com/v1/tracks/{id}` |
+| Links | The song's details from the metadata service, as for liked songs. The Web API answers this session's token with 429 from the first request. |
 
-The first five are undocumented and can change without notice. Whether Spotify gives the liked songs to a sign-in that asked only for `streaming` is not known yet; when it refuses, the add-on answers `unsupported` and playback is not touched. `src/search.rs` holds the hash that names the search query. When Spotify drops that query, the hash needs an update. The same goes for `src/banner.rs`, where only the wide picture is lost until then.
+All six are undocumented and can change without notice, except the Web API search. Whether Spotify gives the liked songs to a sign-in that asked only for `streaming` is not known yet; when it refuses, the add-on answers `unsupported` and playback is not touched. `src/search.rs` holds the hash that names the search query. When Spotify drops that query, the hash needs an update. The same goes for `src/banner.rs`, where only the wide picture is lost until then.
 
 After a 429 the add-on sends nothing more to that service until the time Spotify named, or for 30 seconds. It keeps the last 32 pages in memory for 10 minutes and writes none of them to disk. Signing out empties them.
 
@@ -71,9 +71,15 @@ Results map to Banana's `Track` contract: tracks without a valid 22-character ba
 
 `src/playback.rs` drives a `librespot` player with the `rodio` sink and `SoftMixer`. `playback` messages report `playing`, `paused`, `ended` or `failed` with `positionMs` once a second, and carry the id of the play they belong to.
 
+## Connections
+
+Windows does the TLS and judges the certificates (`native-tls`), so the add-on works behind a virus scanner or a work network that reads HTTPS, as long as Windows trusts its certificate.
+
+Banana passes the proxy it goes through as `HTTPS_PROXY`. The web requests use it, and so does `librespot`, for a plain `http://` proxy without a password. Spotify's own connection for the account and playback isn't HTTPS, so some proxies refuse it. Then the add-on connects once more without the proxy.
+
 ## Spike findings (2026-12-21)
 
-- `librespot 0.8.0` from crates.io does not compile on a fresh lockfile (`vergen 9.1.0` and `vergen-lib` mismatch). Pinned `librespot` `dev` at commit `15e02e86c72d96dd39d548e3749f00abe39ffdde` compiles cleanly on Windows x64 (Rust 1.97.1) using only `librespot-core`, `librespot-oauth`, and `librespot-playback` with `rustls-tls-webpki-roots` and `rodio-backend`, and without Connect or discovery crates.
+- `librespot 0.8.0` from crates.io does not compile on a fresh lockfile (`vergen 9.1.0` and `vergen-lib` mismatch). Pinned `librespot` `dev` at commit `15e02e86c72d96dd39d548e3749f00abe39ffdde` compiles cleanly on Windows x64 (Rust 1.97.1) using only `librespot-core`, `librespot-oauth`, and `librespot-playback` with `rustls-tls-webpki-roots` (since replaced, see Connections) and `rodio-backend`, and without Connect or discovery crates.
 - Normal-process Windows audio works with `rodio 0.21.1` on `cpal 0.16.0` / WASAPI (tested with a 120 ms 440 Hz tone). Inside an AppContainer, `cpal 0.16.0` as released ends the process when the sound thread starts, so `vendor/cpal` carries a one-line fix (see `vendor/README.md`).
 - Anonymous Spotify web tokens are blocked (`open.spotify.com/get_access_token` returns 403, `open.spotify.com/api/token` returns 400, and `oembed` omits the artist name). Signed-in `librespot` `login5` tokens avoid developer keys.
 

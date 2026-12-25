@@ -1,7 +1,7 @@
 //! What the add-on remembers while it runs, and nowhere else: the pages it loaded a moment ago, and how long Spotify asked
 //! it to be quiet.
 
-use crate::library::Cursor;
+use crate::library::{Cursor, Listing};
 use crate::protocol::{Artist, Release, Track};
 use crate::spotify::SpotifyFailure;
 use std::collections::VecDeque;
@@ -9,8 +9,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 const MAX_PAGES: usize = 32;
-/// The most cursors handed out and still known. Banana asks for one list page at a time.
-const MAX_CURSORS: usize = 64;
+/// The most cursors handed out and still known. A Play on a whole playlist or on Liked songs reads up to 40 pages one
+/// after another, so a list the listener comes back to after a few of those still has its place. Each is a short path
+/// and a number.
+pub const MAX_CURSORS: usize = 1024;
 const PAGE_LIFE: Duration = Duration::from_secs(10 * 60);
 /// How long to be quiet after a 429 that names no time.
 const DEFAULT_QUIET: Duration = Duration::from_secs(30);
@@ -52,6 +54,9 @@ struct Inner {
     cursors: VecDeque<(String, Cursor)>,
     /// The songs of the playlists read last, by path, the newest at the end, so the next pages of one need no new download.
     playlists: VecDeque<(String, Arc<KeptPlaylist>)>,
+    /// The answers of liked songs read last, by path and when, the newest at the end, so the next pages of one need no new
+    /// download.
+    likes: VecDeque<(String, Instant, Arc<Listing>)>,
 }
 
 /// A playlist's songs as one answer listed them, and whether it holds more than that.
@@ -63,6 +68,8 @@ pub struct KeptPlaylist {
 
 /// The most playlists whose songs are kept at once.
 const MAX_KEPT_PLAYLISTS: usize = 4;
+/// The most answers of liked songs kept at once.
+const MAX_KEPT_LIKES: usize = 4;
 
 #[derive(Default)]
 pub struct Memory(Mutex<Inner>);
@@ -108,6 +115,7 @@ impl Memory {
         inner.pages.clear();
         inner.cursors.clear();
         inner.playlists.clear();
+        inner.likes.clear();
     }
 
     /// Keeps the songs of the playlist at `path`, read for `account`, in place of what was kept for it before.
@@ -128,6 +136,26 @@ impl Memory {
         let inner = self.lock();
         let (_, playlist) = inner.playlists.iter().find(|(kept, _)| kept == path)?;
         Some(Arc::clone(playlist))
+    }
+
+    /// Keeps one answer of liked songs at `path`, read for `account` at `now`, in place of what was kept for it before.
+    pub fn keep_likes(&self, account: u64, path: &str, listing: Arc<Listing>, now: Instant) {
+        let mut inner = self.lock();
+        if account != inner.account {
+            return;
+        }
+        inner.likes.retain(|(kept, ..)| kept != path);
+        if inner.likes.len() == MAX_KEPT_LIKES {
+            inner.likes.pop_front();
+        }
+        inner.likes.push_back((path.to_owned(), now, listing));
+    }
+
+    /// The answer of liked songs kept for `path`, while it is young.
+    pub fn kept_likes(&self, path: &str, now: Instant) -> Option<Arc<Listing>> {
+        let inner = self.lock();
+        let (_, read, listing) = inner.likes.iter().find(|(kept, ..)| kept == path)?;
+        (now.saturating_duration_since(*read) < PAGE_LIFE).then(|| Arc::clone(listing))
     }
 
     /// Keeps `cursor` and gives the handle Banana sends back for the page after. None when it was made for an account that
@@ -250,5 +278,35 @@ mod tests {
         );
         memory.limited(Service::Search, None, now);
         assert_eq!(memory.may_ask(Service::Search, now), ms(30_000));
+    }
+
+    #[test]
+    fn liked_songs_are_kept_a_while_for_this_account_only() {
+        let (memory, now) = (Memory::default(), Instant::now());
+        let account = memory.account();
+        let listing = |n: usize| {
+            Arc::new(Listing {
+                tracks: vec![format!("spotify:track:{n:0>22}")],
+                ..Listing::default()
+            })
+        };
+        for n in 0..=MAX_KEPT_LIKES {
+            memory.keep_likes(account, &n.to_string(), listing(n), now);
+        }
+        assert!(
+            memory.kept_likes("0", now).is_none(),
+            "pushed out by newer ones"
+        );
+        assert_eq!(memory.kept_likes("1", now), Some(listing(1)));
+        memory.keep_likes(account, "1", listing(7), now);
+        assert_eq!(memory.kept_likes("1", now), Some(listing(7)), "read again");
+        assert!(memory.kept_likes("1", now + PAGE_LIFE).is_none(), "too old");
+        memory.sign_out();
+        assert!(memory.kept_likes("2", now).is_none());
+        memory.keep_likes(account, "2", listing(2), now);
+        assert!(
+            memory.kept_likes("2", now).is_none(),
+            "read before the sign-out"
+        );
     }
 }

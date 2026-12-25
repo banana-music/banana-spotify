@@ -2,7 +2,7 @@
   "schema": 1,
   "id": "spotify-librespot",
   "name": "Spotify (unofficial)",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "kind": "provider",
   "description": "Searches and plays Spotify with your Premium account.",
   "disclaimer": "Unofficial. Needs Spotify Premium. Your account could be limited or banned.",
