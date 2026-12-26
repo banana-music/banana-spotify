@@ -6,6 +6,7 @@
 
 use std::collections::HashSet;
 use std::fs;
+use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
@@ -383,6 +384,8 @@ pub struct Access {
     pub base_url: String,
     /// The listener's country as two capital letters, or empty when the session does not know it yet.
     pub country: String,
+    /// [`Memory::session`] of the session these are from.
+    pub session: u64,
 }
 
 /// Transport abstraction for requests to Spotify.
@@ -510,6 +513,17 @@ impl<H: SpotifyHttp> SpotifyClient<H> {
         Ok(response)
     }
 
+    /// Notes how Spotify took the session's token, on a request every sign-in may make. 401 there means it no longer does,
+    /// so the next request signs in again. The liked songs and the playlist service are left out: a session that may play
+    /// but not read them gets 401 or 403 there.
+    fn heard(&self, service: Service, status: u16, access: &Access) {
+        match status {
+            200 => self.memory.authorized(access.session, service),
+            401 => self.memory.unauthorized(access.session, service),
+            _ => {}
+        }
+    }
+
     /// Searches songs the way Spotify's apps do, and through the Web API when Spotify does not take that query.
     pub fn search(&self, query: &str, access: &Access) -> Result<Vec<Track>, SpotifyFailure> {
         let trimmed = validate_query(query)?;
@@ -524,6 +538,7 @@ impl<H: SpotifyHttp> SpotifyClient<H> {
                     thread::sleep(HOLLOW_WAIT);
                 }
                 let response = self.ask(Service::Search, &request, access)?;
+                self.heard(Service::Search, response.status, access);
                 match response.status {
                     200 => {
                         if let Some(tracks) = search::parse(&response.body)? {
@@ -552,6 +567,7 @@ impl<H: SpotifyHttp> SpotifyClient<H> {
         )
         .map_err(|_| SpotifyFailure::failed())?;
         let response = self.ask(Service::WebApi, &json_get(url.into()), access)?;
+        self.heard(Service::WebApi, response.status, access);
         match response.status {
             200 => parse_search_response(&response.body),
             404 => Err(SpotifyFailure::not_found()),
@@ -855,6 +871,7 @@ impl<H: SpotifyHttp> SpotifyClient<H> {
             content_type: PROTOBUF,
         };
         let response = self.ask(Service::Metadata, &request, access)?;
+        self.heard(Service::Metadata, response.status, access);
         match response.status {
             200 => pages::Answers::parse(&response.body),
             404 => Err(SpotifyFailure::not_found()),
@@ -1205,6 +1222,15 @@ fn sign_in_refused(error: &LibrespotError) -> bool {
     }
 }
 
+/// Whether a failed token request says Spotify no longer takes the session's sign-in: an HTTP 401, or a login answer that
+/// refuses it, which `librespot` calls a failed precondition.
+fn token_refused(error: &LibrespotError) -> bool {
+    matches!(
+        error.kind,
+        ErrorKind::Unauthenticated | ErrorKind::FailedPrecondition
+    )
+}
+
 /// A sign-in the user has not finished yet. The task ends with a connected session, or without one.
 struct PendingSignIn {
     url: String,
@@ -1219,6 +1245,8 @@ pub struct Lookups {
     session: Session,
     handle: tokio::runtime::Handle,
     account: u64,
+    /// [`Memory::session`] of `session`.
+    number: u64,
 }
 
 impl Lookups {
@@ -1324,7 +1352,13 @@ impl Lookups {
     fn access(&self, metadata: bool) -> Result<Access, SpotifyFailure> {
         let ask = async {
             let token = self.session.login5().auth_token().await;
-            let token = token.map_err(|error| SpotifyFailure::from_librespot(&error))?;
+            let token = token.map_err(|error| {
+                if token_refused(&error) {
+                    self.client.memory.unauthorized(self.number, Service::Login);
+                }
+                SpotifyFailure::from_librespot(&error)
+            })?;
+            self.client.memory.authorized(self.number, Service::Login);
             let spclient = self.session.spclient();
             let client_token = tokio::time::timeout(CLIENT_TOKEN_TIMEOUT, spclient.client_token())
                 .await
@@ -1341,6 +1375,7 @@ impl Lookups {
                 client_token,
                 base_url,
                 country: self.session.country(),
+                session: self.number,
             })
         };
         self.handle
@@ -1523,6 +1558,7 @@ impl SpotifyRuntime {
         let session = self.connected_session()?;
         Ok(Lookups {
             account: self.client.memory.account(),
+            number: self.client.memory.session(),
             client: self.client.clone(),
             session,
             handle: self.handle(),
@@ -1546,17 +1582,36 @@ impl SpotifyRuntime {
     }
 
     fn replace_session(&mut self, session: Session) {
+        self.client.memory.new_session();
         if let Some(previous) = self.session.replace(session) {
             previous.shutdown();
         }
     }
 
-    /// The live session, connecting again from stored credentials when there is none.
+    /// The live session, connecting again from stored credentials when there is none, or when Spotify answered the one
+    /// there is with 401.
     pub fn connected_session(&mut self) -> Result<Session, SpotifyFailure> {
+        self.session_from(|config, cache, credentials| {
+            open_session(config, cache, credentials, false)
+        })
+    }
+
+    /// [`Self::connected_session`], with `open` as the sign-in.
+    fn session_from<F>(
+        &mut self,
+        open: impl FnOnce(SessionConfig, Cache, Credentials) -> F,
+    ) -> Result<Session, SpotifyFailure>
+    where
+        F: Future<Output = Result<Session, SpotifyFailure>>,
+    {
         // A sign-in the user has just approved has its session already: connecting again would make a second one.
         self.finish_sign_in();
         if self.drop_free_account() {
             return Err(SpotifyFailure::failed());
+        }
+        if self.client.memory.wants_new_session() {
+            // Let go of, not shut down: the player has its own hold on it, so the song that plays goes on.
+            self.session = None;
         }
         if let Some(session) = &self.session
             && !session.is_invalid()
@@ -1572,7 +1627,7 @@ impl SpotifyRuntime {
         let config = self.session_config()?;
         let connected = self
             .rt
-            .block_on(open_session(config, cache, credentials, false));
+            .block_on(async { open(config, cache, credentials).await });
         if self.drop_free_account() {
             return Err(SpotifyFailure::failed());
         }
@@ -1656,6 +1711,7 @@ mod tests {
             client_token: None,
             base_url: "https://gew1-spclient.spotify.com:443".into(),
             country: "PL".into(),
+            session: 0,
         }
     }
 
@@ -2135,6 +2191,133 @@ mod tests {
         let nobody = runtime.lookups().map(|_| ()).unwrap_err();
         assert_eq!(nobody, SpotifyFailure::signed_out());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Signs in without Spotify, and counts how often.
+    fn stand_in(
+        runtime: &mut SpotifyRuntime,
+        sign_ins: &mut u32,
+        refused: bool,
+    ) -> Result<Session, SpotifyFailure> {
+        runtime.session_from(|config, cache, _| {
+            *sign_ins += 1;
+            async move {
+                if refused {
+                    return Err(SpotifyFailure::signed_out());
+                }
+                Ok(Session::new(config, Some(cache)))
+            }
+        })
+    }
+
+    /// One search of the session in use, which Spotify answers with `status`.
+    fn searched(runtime: &SpotifyRuntime, status: u16) -> Result<Vec<Track>, SpotifyFailure> {
+        let client = SpotifyClient {
+            http: FakeHttp::default().then(status, PATHFINDER_SONG),
+            memory: Arc::clone(&runtime.client.memory),
+        };
+        let access = Access {
+            session: client.memory.session(),
+            ..access()
+        };
+        client.search("daft punk", &access)
+    }
+
+    #[test]
+    fn a_401_signs_in_again_once_and_a_sign_in_refused_then_says_signed_out() {
+        let dir = std::env::temp_dir().join(format!("banana-spotify-401-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let paths = AddonPaths::new(dir.clone()).unwrap();
+        // Made up here, never a real sign-in.
+        let made_up = Credentials::with_password("nate", "made-up");
+        paths.librespot_cache().unwrap().save_credentials(&made_up);
+        let mut runtime =
+            SpotifyRuntime::with_account_store(AccountStore::with_paths(paths.clone())).unwrap();
+        let mut sign_ins = 0;
+        let first = stand_in(&mut runtime, &mut sign_ins, false).unwrap();
+        let earlier = runtime.client.memory.session();
+
+        // Two requests fail together: each is answered as before, and the next request signs in once.
+        for _ in 0..2 {
+            assert_eq!(searched(&runtime, 401), Err(SpotifyFailure::failed()));
+        }
+        let second = stand_in(&mut runtime, &mut sign_ins, false).unwrap();
+        assert_eq!(sign_ins, 2);
+        assert_ne!(second.session_id(), first.session_id());
+        assert!(!first.is_invalid(), "a song that plays on it goes on");
+
+        // The same request gets a 401 again, and one of the earlier session comes late: no third sign-in.
+        assert_eq!(searched(&runtime, 401), Err(SpotifyFailure::failed()));
+        runtime
+            .client
+            .memory
+            .unauthorized(earlier, Service::Metadata);
+        let same = stand_in(&mut runtime, &mut sign_ins, false).unwrap();
+        assert_eq!(same.session_id(), second.session_id());
+        assert_eq!(sign_ins, 2);
+
+        // Once it has worked, a later 401 counts again. Spotify now refuses the sign-in itself.
+        assert!(searched(&runtime, 200).is_ok());
+        assert_eq!(searched(&runtime, 401), Err(SpotifyFailure::failed()));
+        assert_eq!(
+            stand_in(&mut runtime, &mut sign_ins, true).map(|_| ()),
+            Err(SpotifyFailure::signed_out())
+        );
+        assert_eq!(sign_ins, 3);
+        assert_eq!(runtime.account_status(), (false, None));
+        assert_eq!(
+            stand_in(&mut runtime, &mut sign_ins, true).map(|_| ()),
+            Err(SpotifyFailure::signed_out())
+        );
+        assert_eq!(sign_ins, 3, "nothing is left to sign in with");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_401_on_song_details_signs_in_again_and_one_on_the_library_does_not() {
+        let uri = crate::playlists::tests::playlist(1);
+        let http = FakeHttp::default()
+            .then(401, "")
+            .then(403, "")
+            .then(401, "")
+            .then(401, "")
+            .then(401, "");
+        let client = SpotifyClient::new(http);
+        let account = client.memory.account();
+        for _ in 0..2 {
+            let refused = client.playlist(&uri, &access()).unwrap_err();
+            assert_eq!(refused.code, ErrorCode::Unsupported);
+        }
+        let refused = client
+            .playlists(None, account, "nate", &access())
+            .unwrap_err();
+        assert_eq!(refused.code, ErrorCode::Unsupported);
+        let refused = client.likes(None, account, "nate", &access()).unwrap_err();
+        assert_eq!(refused.code, ErrorCode::Unsupported);
+        assert!(!client.memory.wants_new_session());
+
+        let link = "spotify:track:0000000000000000000001";
+        assert_eq!(
+            client.resolve(link, &access()),
+            Err(SpotifyFailure::failed())
+        );
+        assert!(client.memory.wants_new_session());
+    }
+
+    #[test]
+    fn a_token_request_spotify_refuses_counts_as_a_401() {
+        assert!(token_refused(&LibrespotError::unauthenticated("401")));
+        assert!(token_refused(&LibrespotError::failed_precondition(
+            "Login request was denied: INVALID_CREDENTIALS"
+        )));
+        for other in [
+            LibrespotError::unavailable("503"),
+            LibrespotError::deadline_exceeded("slow"),
+            LibrespotError::resource_exhausted("429"),
+            LibrespotError::permission_denied("403"),
+        ] {
+            assert!(!token_refused(&other), "{other:?}");
+        }
     }
 
     #[test]
