@@ -363,6 +363,17 @@ mod tests {
     }
 
     #[test]
+    fn a_401_from_before_a_sign_out_says_nothing_about_the_next_account() {
+        let (memory, now) = (Memory::default(), Instant::now());
+        let earlier = memory.session();
+        memory.sign_out();
+        memory.unauthorized(earlier, Service::Search, now);
+        assert!(!memory.wants_new_session());
+        memory.unauthorized(memory.session(), Service::Search, now);
+        assert!(memory.wants_new_session());
+    }
+
+    #[test]
     fn a_limited_service_is_left_alone_until_the_time_it_named() {
         let (memory, now) = (Memory::default(), Instant::now());
         let ms = |left| Err(SpotifyFailure::rate_limited(Some(left)));

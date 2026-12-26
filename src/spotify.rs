@@ -2285,6 +2285,36 @@ mod tests {
     }
 
     #[test]
+    fn answers_that_go_back_and_forth_sign_in_again_once_in_five_minutes() {
+        let dir = std::env::temp_dir().join(format!("banana-spotify-turns-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let paths = AddonPaths::new(dir.clone()).unwrap();
+        // Made up here, never a real sign-in.
+        let made_up = Credentials::with_password("listener", "made-up");
+        paths.librespot_cache().unwrap().save_credentials(&made_up);
+        let mut runtime =
+            SpotifyRuntime::with_account_store(AccountStore::with_paths(paths.clone())).unwrap();
+        let mut sign_ins = 0;
+        stand_in(&mut runtime, &mut sign_ins, false).unwrap();
+
+        for _ in 0..20 {
+            assert!(searched(&runtime, 200).is_ok());
+            assert_eq!(searched(&runtime, 401), Err(SpotifyFailure::failed()));
+            stand_in(&mut runtime, &mut sign_ins, false).unwrap();
+        }
+        assert_eq!(sign_ins, 2, "one new sign-in for all of them");
+
+        // A 401 after the five minutes signs in again.
+        assert!(searched(&runtime, 200).is_ok());
+        let later = Instant::now() + Duration::from_secs(5 * 60);
+        let memory = &runtime.client.memory;
+        memory.unauthorized(memory.session(), Service::Search, later);
+        stand_in(&mut runtime, &mut sign_ins, false).unwrap();
+        assert_eq!(sign_ins, 3);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_401_on_song_details_signs_in_again_and_one_on_the_library_does_not() {
         let uri = crate::playlists::tests::playlist(1);
         let http = FakeHttp::default()
