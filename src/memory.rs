@@ -18,6 +18,10 @@ const PAGE_LIFE: Duration = Duration::from_secs(10 * 60);
 const DEFAULT_QUIET: Duration = Duration::from_secs(30);
 /// How long a stored query counts as unknown to Spotify once it said so.
 const REFUSED_LIFE: Duration = Duration::from_secs(10 * 60);
+/// How long after a new sign-in a 401 makes no other one: answers that go back and forth must not become a sign-in each.
+const RENEW_REST: Duration = Duration::from_secs(5 * 60);
+/// How many [`Service`]s there are.
+const SERVICES: usize = 5;
 
 /// The Spotify services the add-on asks. Each has a limit of its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,6 +31,8 @@ pub enum Service {
     WebApi,
     /// The wide picture of an artist's page, on the service that searches. A limit there must not stop the search.
     Banner,
+    /// Where a session gets its access token.
+    Login,
 }
 
 /// A loaded page.
@@ -48,8 +54,17 @@ struct Inner {
     account: u64,
     /// The pages by reference, the one used last at the end.
     pages: VecDeque<(String, Instant, Page)>,
-    quiet_until: [Option<Instant>; 4],
-    refused_until: [Option<Instant>; 4],
+    quiet_until: [Option<Instant>; SERVICES],
+    refused_until: [Option<Instant>; SERVICES],
+    /// The number of the session in use.
+    session: u64,
+    /// Spotify answered the session in use with 401, so the next request signs in again.
+    renew: bool,
+    /// The services a new sign-in was made for that have not taken a token since. Another 401 from one of them makes no
+    /// further sign-in.
+    renewed_for: [bool; SERVICES],
+    /// When a 401 last asked for a new sign-in.
+    renewed_at: Option<Instant>,
     /// The places in lists that Banana holds a handle to, the newest at the end. Only the handle leaves the add-on.
     cursors: VecDeque<(String, Cursor)>,
     /// The songs of the playlists read last, by path, the newest at the end, so the next pages of one need no new download.
@@ -125,10 +140,54 @@ impl Memory {
     pub fn sign_out(&self) {
         let mut inner = self.lock();
         inner.account += 1;
+        // A request of this account that is still on its way says nothing about the next one.
+        inner.session += 1;
         inner.pages.clear();
         inner.cursors.clear();
         inner.playlists.clear();
         inner.likes.clear();
+        inner.renew = false;
+        inner.renewed_for = [false; SERVICES];
+        inner.renewed_at = None;
+    }
+
+    /// Changes with every new session. A request notes it, so that a late answer to an earlier session says nothing about
+    /// the one in use.
+    pub fn session(&self) -> u64 {
+        self.lock().session
+    }
+
+    /// Another session is in use now.
+    pub fn new_session(&self) {
+        let mut inner = self.lock();
+        inner.session += 1;
+        inner.renew = false;
+    }
+
+    /// `service` answered 401 to the session numbered `session`. Requests that fail together ask for one new sign-in.
+    pub fn unauthorized(&self, session: u64, service: Service, now: Instant) {
+        let mut inner = self.lock();
+        let rests = inner
+            .renewed_at
+            .is_some_and(|at| now.saturating_duration_since(at) < RENEW_REST);
+        if inner.session == session && !inner.renewed_for[service as usize] && !rests {
+            inner.renewed_at = Some(now);
+            inner.renewed_for[service as usize] = true;
+            inner.renew = true;
+        }
+    }
+
+    /// `service` took the token of the session numbered `session`, so a later 401 from it may sign in again.
+    pub fn authorized(&self, session: u64, service: Service) {
+        let mut inner = self.lock();
+        if inner.session == session && !inner.renew {
+            inner.renewed_for[service as usize] = false;
+        }
+    }
+
+    /// Whether the next request is to sign in again.
+    pub fn wants_new_session(&self) -> bool {
+        self.lock().renew
     }
 
     /// Keeps the songs of the playlist at `path`, read for `account`, in place of what was kept for it before.
@@ -301,6 +360,17 @@ mod tests {
             Some(page("a")),
             "asked for before the sign-out"
         );
+    }
+
+    #[test]
+    fn a_401_from_before_a_sign_out_says_nothing_about_the_next_account() {
+        let (memory, now) = (Memory::default(), Instant::now());
+        let earlier = memory.session();
+        memory.sign_out();
+        memory.unauthorized(earlier, Service::Search, now);
+        assert!(!memory.wants_new_session());
+        memory.unauthorized(memory.session(), Service::Search, now);
+        assert!(memory.wants_new_session());
     }
 
     #[test]
