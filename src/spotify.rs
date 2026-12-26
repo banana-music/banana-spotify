@@ -1452,6 +1452,8 @@ pub struct SpotifyRuntime {
     client: SpotifyClient<RealSpotifyHttp>,
     session: Option<Session>,
     pending: Option<PendingSignIn>,
+    /// Whether this Banana names `coverOnly`. For an older one the add-on reads no profile at all, also not the account's own.
+    reads_profiles: bool,
 }
 
 impl SpotifyRuntime {
@@ -1473,6 +1475,7 @@ impl SpotifyRuntime {
             client: SpotifyClient::new(http),
             session: None,
             pending: None,
+            reads_profiles: Features::from_env().cover_only,
         })
     }
 
@@ -1573,8 +1576,12 @@ impl SpotifyRuntime {
         }
     }
 
-    /// The name of the account `session` is for, once it comes or after a moment without it.
+    /// The name of the account `session` is for, once it comes or after a moment without it. Asked for only right after the
+    /// user connected, and only for a Banana that [`Self::reads_profiles`] is for.
     fn own_name(&self, session: Session) -> Option<String> {
+        if !self.reads_profiles {
+            return None;
+        }
         let username = session.username();
         let name = self.lookups_with(session).ask_name(&username)?;
         name.recv_timeout(OWN_NAME_GRACE).ok().flatten()
@@ -2143,6 +2150,30 @@ mod tests {
             AccountView::signed_in(Some("Ana Silva".into()))
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_accounts_own_profile_is_read_only_for_a_banana_that_names_cover_only() {
+        let mut runtime = SpotifyRuntime::with_account_store(AccountStore { paths: None }).unwrap();
+        assert!(!runtime.reads_profiles, "a Banana that names nothing");
+        let session = {
+            let _runtime = runtime.rt.enter();
+            Session::new(SessionConfig::default(), None)
+        };
+        // A name that is known already, so nothing goes to Spotify here.
+        let memory = Arc::clone(&runtime.client.memory);
+        memory.keep_name(
+            memory.account(),
+            &session.username(),
+            Some("Ana Silva".into()),
+        );
+        assert_eq!(runtime.own_name(session.clone()), None);
+        runtime.reads_profiles = true;
+        assert_eq!(
+            runtime.own_name(session.clone()).as_deref(),
+            Some("Ana Silva")
+        );
+        session.shutdown();
     }
 
     #[test]

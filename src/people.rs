@@ -44,13 +44,19 @@ pub fn has_profile(owner: &str) -> bool {
     owner != SPOTIFY
 }
 
-/// What a playlist of `owner` says it is by, when its profile gave `name`. Someone who calls themselves Spotify gets no name,
-/// so that nobody passes for it.
+/// Whether `name` reads as Spotify's own: in any case, and with spaces, marks or invisible characters in it.
+fn passes_for_spotify(name: &str) -> bool {
+    let letters: String = name.chars().filter(|c| c.is_alphanumeric()).collect();
+    letters.eq_ignore_ascii_case(SPOTIFY)
+}
+
+/// What a playlist of `owner` says it is by, when its profile gave `name`. Only Spotify's own account is `spotify`, which
+/// Banana shows as Spotify. Someone who calls themselves that gets no name, so that nobody passes for it.
 pub fn shown_owner(owner: &str, name: Option<String>) -> String {
     if !has_profile(owner) {
         return SPOTIFY.to_owned();
     }
-    name.filter(|name| !name.eq_ignore_ascii_case(SPOTIFY))
+    name.filter(|name| !passes_for_spotify(name))
         .unwrap_or_else(|| UNNAMED.to_owned())
 }
 
@@ -118,7 +124,30 @@ mod tests {
     fn an_owner_without_a_name_is_not_shown_by_the_code() {
         assert_eq!(shown_owner(CODE, Some("Ana".into())), "Ana");
         assert_eq!(shown_owner(CODE, None), "Spotify");
-        assert_eq!(shown_owner(CODE, Some("spotify".into())), "Spotify");
         assert_eq!(shown_owner("spotify", None), "spotify");
+    }
+
+    #[test]
+    fn only_spotifys_own_account_is_sent_as_spotify() {
+        for name in [
+            "spotify",
+            "Spotify",
+            "SPOTIFY",
+            "  spotify ",
+            "Spot\u{200b}ify",
+            "spotify\u{200d}",
+            "S p o t i f y",
+            "Spotify.",
+        ] {
+            let profile = format!(r#"{{"name":"{name}"}}"#);
+            let read = parse(CODE, profile.as_bytes());
+            assert!(read.is_some(), "{name}");
+            assert_eq!(shown_owner(CODE, read), UNNAMED, "{name}");
+        }
+        for name in ["Spotify Fan", "Ana"] {
+            assert_eq!(shown_owner(CODE, Some(name.into())), name);
+        }
+        // The account itself, whatever it calls itself.
+        assert_eq!(shown_owner(SPOTIFY, Some("Ana".into())), "spotify");
     }
 }
