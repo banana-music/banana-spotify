@@ -18,6 +18,8 @@ const PAGE_LIFE: Duration = Duration::from_secs(10 * 60);
 const DEFAULT_QUIET: Duration = Duration::from_secs(30);
 /// How long a stored query counts as unknown to Spotify once it said so.
 const REFUSED_LIFE: Duration = Duration::from_secs(10 * 60);
+/// How long after a new sign-in a 401 makes no other one: answers that go back and forth must not become a sign-in each.
+const RENEW_REST: Duration = Duration::from_secs(5 * 60);
 /// How many [`Service`]s there are.
 const SERVICES: usize = 5;
 
@@ -61,6 +63,8 @@ struct Inner {
     /// The services a new sign-in was made for that have not taken a token since. Another 401 from one of them makes no
     /// further sign-in.
     renewed_for: [bool; SERVICES],
+    /// When a 401 last asked for a new sign-in.
+    renewed_at: Option<Instant>,
     /// The places in lists that Banana holds a handle to, the newest at the end. Only the handle leaves the add-on.
     cursors: VecDeque<(String, Cursor)>,
     /// The songs of the playlists read last, by path, the newest at the end, so the next pages of one need no new download.
@@ -136,12 +140,15 @@ impl Memory {
     pub fn sign_out(&self) {
         let mut inner = self.lock();
         inner.account += 1;
+        // A request of this account that is still on its way says nothing about the next one.
+        inner.session += 1;
         inner.pages.clear();
         inner.cursors.clear();
         inner.playlists.clear();
         inner.likes.clear();
         inner.renew = false;
         inner.renewed_for = [false; SERVICES];
+        inner.renewed_at = None;
     }
 
     /// Changes with every new session. A request notes it, so that a late answer to an earlier session says nothing about
@@ -158,9 +165,13 @@ impl Memory {
     }
 
     /// `service` answered 401 to the session numbered `session`. Requests that fail together ask for one new sign-in.
-    pub fn unauthorized(&self, session: u64, service: Service) {
+    pub fn unauthorized(&self, session: u64, service: Service, now: Instant) {
         let mut inner = self.lock();
-        if inner.session == session && !inner.renewed_for[service as usize] {
+        let rests = inner
+            .renewed_at
+            .is_some_and(|at| now.saturating_duration_since(at) < RENEW_REST);
+        if inner.session == session && !inner.renewed_for[service as usize] && !rests {
+            inner.renewed_at = Some(now);
             inner.renewed_for[service as usize] = true;
             inner.renew = true;
         }

@@ -51,7 +51,7 @@ To remove it, press Uninstall and then Confirm uninstall on the same card. That 
 
 The `account` handler (`status`, `signIn`, `signOut`) keeps reusable `librespot` credentials strictly inside `BANANA_ADDON_DATA` (`credentials/credentials.json` and `audio/`). `signIn` reconnects stored credentials when present. Otherwise it asks Spotify for a device code with `librespot-oauth`, answers at once with `authUrl` and `userCode`, and waits for your approval in the background. `signOut` cancels a waiting sign-in, shuts down any session and deletes stored credentials and cached audio files.
 
-Every request uses the signed-in `librespot` session's `login5` bearer token (`Session::login5().auth_token()`), so Banana needs no Spotify developer app keys. When Spotify answers 401 to a search, to song details or to the token request, the next request signs in again with the stored sign-in, and a refusal then shows the account as signed out. A 401 from liked songs or playlists doesn't, because there it can mean the account may only play.
+Every request uses the signed-in `librespot` session's `login5` bearer token (`Session::login5().auth_token()`), so Banana needs no Spotify developer app keys. When Spotify answers 401 to a search, to song details or to the token request, the next request signs in again with the stored sign-in, at most once in 5 minutes, and a refusal then shows the account as signed out. A 401 from liked songs or playlists doesn't, because there it can mean the account may only play.
 
 | Needed | Where it comes from |
 |---|---|

@@ -519,7 +519,9 @@ impl<H: SpotifyHttp> SpotifyClient<H> {
     fn heard(&self, service: Service, status: u16, access: &Access) {
         match status {
             200 => self.memory.authorized(access.session, service),
-            401 => self.memory.unauthorized(access.session, service),
+            401 => self
+                .memory
+                .unauthorized(access.session, service, Instant::now()),
             _ => {}
         }
     }
@@ -1223,12 +1225,13 @@ fn sign_in_refused(error: &LibrespotError) -> bool {
 }
 
 /// Whether a failed token request says Spotify no longer takes the session's sign-in: an HTTP 401, or a login answer that
-/// refuses it, which `librespot` calls a failed precondition.
+/// refuses the credentials. `librespot` calls every refused login a failed precondition, "try again later" too.
 fn token_refused(error: &LibrespotError) -> bool {
-    matches!(
-        error.kind,
-        ErrorKind::Unauthenticated | ErrorKind::FailedPrecondition
-    )
+    match error.kind {
+        ErrorKind::Unauthenticated => true,
+        ErrorKind::FailedPrecondition => error.error.to_string().ends_with("INVALID_CREDENTIALS"),
+        _ => false,
+    }
 }
 
 /// A sign-in the user has not finished yet. The task ends with a connected session, or without one.
@@ -1354,7 +1357,9 @@ impl Lookups {
             let token = self.session.login5().auth_token().await;
             let token = token.map_err(|error| {
                 if token_refused(&error) {
-                    self.client.memory.unauthorized(self.number, Service::Login);
+                    self.client
+                        .memory
+                        .unauthorized(self.number, Service::Login, Instant::now());
                 }
                 SpotifyFailure::from_librespot(&error)
             })?;
@@ -2251,14 +2256,20 @@ mod tests {
         runtime
             .client
             .memory
-            .unauthorized(earlier, Service::Metadata);
+            .unauthorized(earlier, Service::Metadata, Instant::now());
         let same = stand_in(&mut runtime, &mut sign_ins, false).unwrap();
         assert_eq!(same.session_id(), second.session_id());
         assert_eq!(sign_ins, 2);
 
-        // Once it has worked, a later 401 counts again. Spotify now refuses the sign-in itself.
+        // It works, then a 401 right after: still no third one.
         assert!(searched(&runtime, 200).is_ok());
         assert_eq!(searched(&runtime, 401), Err(SpotifyFailure::failed()));
+        assert!(!runtime.client.memory.wants_new_session());
+
+        // Five minutes on, a 401 counts again. Spotify now refuses the sign-in itself.
+        let later = Instant::now() + Duration::from_secs(5 * 60);
+        let memory = &runtime.client.memory;
+        memory.unauthorized(memory.session(), Service::Search, later);
         assert_eq!(
             stand_in(&mut runtime, &mut sign_ins, true).map(|_| ()),
             Err(SpotifyFailure::signed_out())
@@ -2315,6 +2326,8 @@ mod tests {
             LibrespotError::deadline_exceeded("slow"),
             LibrespotError::resource_exhausted("429"),
             LibrespotError::permission_denied("403"),
+            LibrespotError::failed_precondition("Login request was denied: TRY_AGAIN_LATER"),
+            LibrespotError::failed_precondition("Couldn't successfully authenticate after 3 times"),
         ] {
             assert!(!token_refused(&other), "{other:?}");
         }
