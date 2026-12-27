@@ -54,6 +54,7 @@ fn run() -> Result<(), String> {
         protocol: PROTOCOL,
         capabilities: CAPABILITIES.iter().map(|c| (*c).to_owned()).collect(),
         name: Some(NAME.into()),
+        cover_only: true,
     };
     send(&hello)?;
 
@@ -122,11 +123,15 @@ fn serve(
             HostMessage::Artist { id, target } if is_page_uri(&target, "artist") => {
                 hand_over(Work::Page { id, uri: target })?;
             }
-            HostMessage::Collection { id, target } if is_page_uri(&target, "album") => {
+            HostMessage::Collection { id, target, .. } if is_page_uri(&target, "album") => {
                 hand_over(Work::Page { id, uri: target })?;
             }
-            HostMessage::Collection { id, target } if is_page_uri(&target, "playlist") => {
-                hand_over(Work::Playlist { id, uri: target })?;
+            HostMessage::Collection {
+                id,
+                target,
+                cover_only,
+            } if is_page_uri(&target, "playlist") => {
+                hand_over(playlist(id, target, cover_only, Features::from_env()))?;
             }
             // Only a playlist's songs come a page at a time: an artist's and an album's come with their page.
             HostMessage::ArtistTracks { id, target, cursor }
@@ -206,10 +211,11 @@ enum Work {
         id: u32,
         cursor: Option<String>,
     },
-    /// A playlist's page.
+    /// A playlist's page. Not `opened` when Banana wants its picture alone, or may do so.
     Playlist {
         id: u32,
         uri: String,
+        opened: bool,
     },
     /// A page of a playlist's songs.
     PlaylistTracks {
@@ -221,6 +227,15 @@ enum Work {
     Play {
         id: u32,
     },
+}
+
+/// The work for a `collection` request for the playlist `uri`, from a Banana that reads `features`.
+fn playlist(id: u32, uri: String, cover_only: bool, features: Features) -> Work {
+    Work::Playlist {
+        id,
+        uri,
+        opened: features.is_opened(cover_only),
+    }
 }
 
 /// The work thread: takes the requests in the order they came, except that a play goes ahead of searches and pages that
@@ -308,8 +323,8 @@ fn work(
                     incomplete,
                 })
             }),
-            Work::Playlist { id, uri } => aside(id, runtime.lookups(), move |lookups| {
-                let (collection, tracks) = lookups.playlist(&uri)?;
+            Work::Playlist { id, uri, opened } => aside(id, runtime.lookups(), move |lookups| {
+                let (collection, tracks) = lookups.playlist(&uri, opened)?;
                 Ok(AddonMessage::Collection {
                     id,
                     collection,
@@ -499,6 +514,17 @@ mod tests {
             id,
             query: "x".into(),
         }
+    }
+
+    #[test]
+    fn only_a_playlist_that_was_surely_opened_counts_as_opened() {
+        let opened = |cover_only, words| {
+            let job = playlist(1, "x".into(), cover_only, Features::parse(words));
+            matches!(job, Work::Playlist { opened: true, .. })
+        };
+        assert!(opened(false, "coverOnly"));
+        assert!(!opened(true, "coverOnly"));
+        assert!(!opened(false, "artists"), "an older Banana does not say");
     }
 
     fn id_of(job: &Work) -> u32 {

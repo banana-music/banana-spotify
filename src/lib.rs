@@ -10,6 +10,7 @@ pub mod library;
 pub mod memory;
 pub mod output;
 pub mod pages;
+pub mod people;
 pub mod playback;
 pub mod playlists;
 pub mod protocol;

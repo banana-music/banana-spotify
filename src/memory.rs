@@ -9,6 +9,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 const MAX_PAGES: usize = 32;
+/// The most accounts whose name is known at once. A list of playlists has 300 at most.
+const MAX_NAMES: usize = 512;
 /// The most cursors handed out and still known. A Play on a whole playlist or on Liked songs reads up to 40 pages one
 /// after another, so a list the listener comes back to after a few of those still has its place. Each is a short path
 /// and a number.
@@ -21,7 +23,7 @@ const REFUSED_LIFE: Duration = Duration::from_secs(10 * 60);
 /// How long after a new sign-in a 401 makes no other one: answers that go back and forth must not become a sign-in each.
 const RENEW_REST: Duration = Duration::from_secs(5 * 60);
 /// How many [`Service`]s there are.
-const SERVICES: usize = 5;
+const SERVICES: usize = 6;
 
 /// The Spotify services the add-on asks. Each has a limit of its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,6 +33,8 @@ pub enum Service {
     WebApi,
     /// The wide picture of an artist's page, on the service that searches. A limit there must not stop the search.
     Banner,
+    /// The profiles that names come from. A limit there must not stop the lists.
+    Profile,
     /// Where a session gets its access token.
     Login,
 }
@@ -72,6 +76,8 @@ struct Inner {
     /// The answers of liked songs read last, by path and when, the newest at the end, so the next pages of one need no new
     /// download.
     likes: VecDeque<(String, Instant, Arc<Listing>)>,
+    /// The names of accounts by username, the newest at the end. None for one that has no name to show.
+    names: VecDeque<(String, Option<String>)>,
 }
 
 /// A playlist's songs as one answer listed them, and whether it holds more than that.
@@ -146,9 +152,30 @@ impl Memory {
         inner.cursors.clear();
         inner.playlists.clear();
         inner.likes.clear();
+        inner.names.clear();
         inner.renew = false;
         inner.renewed_for = [false; SERVICES];
         inner.renewed_at = None;
+    }
+
+    /// Keeps what the profile of `username` said, asked for with the sign-in of `account`, so it is asked for once.
+    pub fn keep_name(&self, account: u64, username: &str, name: Option<String>) {
+        let mut inner = self.lock();
+        if account != inner.account {
+            return;
+        }
+        inner.names.retain(|(kept, _)| kept != username);
+        if inner.names.len() == MAX_NAMES {
+            inner.names.pop_front();
+        }
+        inner.names.push_back((username.to_owned(), name));
+    }
+
+    /// What the profile of `username` said: `Some(None)` when it has no name to show, and none when it was not read yet.
+    pub fn name(&self, username: &str) -> Option<Option<String>> {
+        let inner = self.lock();
+        let (_, name) = inner.names.iter().find(|(kept, _)| kept == username)?;
+        Some(name.clone())
     }
 
     /// Changes with every new session. A request notes it, so that a late answer to an earlier session says nothing about
