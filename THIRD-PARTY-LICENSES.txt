@@ -32,14 +32,14 @@ atomic-waker 1.1.2
   Source: https://crates.io/crates/atomic-waker/1.1.2
   Text: 7, 3, 9
 
-base64 0.23.1
-  Licence: MIT OR Apache-2.0
-  Source: https://crates.io/crates/base64/0.23.1
-  Text: 7, 10
-
 base64 0.22.1
   Licence: MIT OR Apache-2.0
   Source: https://crates.io/crates/base64/0.22.1
+  Text: 7, 10
+
+base64 0.23.1
+  Licence: MIT OR Apache-2.0
+  Source: https://crates.io/crates/base64/0.23.1
   Text: 7, 11
 
 base64ct 1.8.3
@@ -47,14 +47,14 @@ base64ct 1.8.3
   Source: https://crates.io/crates/base64ct/1.8.3
   Text: 4, 12
 
-bitflags 2.13.2
-  Licence: MIT OR Apache-2.0
-  Source: https://crates.io/crates/bitflags/2.13.2
-  Text: 7, 13
-
 bitflags 1.3.2
   Licence: MIT/Apache-2.0
   Source: https://crates.io/crates/bitflags/1.3.2
+  Text: 7, 13
+
+bitflags 2.13.2
+  Licence: MIT OR Apache-2.0
+  Source: https://crates.io/crates/bitflags/2.13.2
   Text: 7, 13
 
 block-buffer 0.10.4
@@ -232,19 +232,19 @@ generic-array 0.14.7
   Source: https://crates.io/crates/generic-array/0.14.7
   Text: 48
 
+getrandom 0.2.17
+  Licence: MIT OR Apache-2.0
+  Source: https://crates.io/crates/getrandom/0.2.17
+  Text: 49, 50
+
 getrandom 0.3.4
   Licence: MIT OR Apache-2.0
   Source: https://crates.io/crates/getrandom/0.3.4
-  Text: 49, 50
+  Text: 49, 51
 
 getrandom 0.4.4
   Licence: MIT OR Apache-2.0
   Source: https://crates.io/crates/getrandom/0.4.4
-  Text: 49, 51
-
-getrandom 0.2.17
-  Licence: MIT OR Apache-2.0
-  Source: https://crates.io/crates/getrandom/0.2.17
   Text: 49, 52
 
 governor 0.10.4
@@ -257,14 +257,14 @@ h2 0.4.21
   Source: https://crates.io/crates/h2/0.4.21
   Text: 54
 
-hashbrown 0.17.2
-  Licence: MIT OR Apache-2.0
-  Source: https://crates.io/crates/hashbrown/0.17.2
-  Text: 7, 55
-
 hashbrown 0.16.1
   Licence: MIT OR Apache-2.0
   Source: https://crates.io/crates/hashbrown/0.16.1
+  Text: 7, 55
+
+hashbrown 0.17.2
+  Licence: MIT OR Apache-2.0
+  Source: https://crates.io/crates/hashbrown/0.17.2
   Text: 7, 55
 
 headers 0.4.2
@@ -642,19 +642,14 @@ quote 1.0.47
   Source: https://crates.io/crates/quote/1.0.47
   Text: 6, 3
 
-rand 0.9.5
-  Licence: MIT OR Apache-2.0
-  Source: https://crates.io/crates/rand/0.9.5
-  Text: 101, 102, 103
-
 rand 0.8.8
   Licence: MIT OR Apache-2.0
   Source: https://crates.io/crates/rand/0.8.8
   Text: 101, 102, 103
 
-rand_chacha 0.9.0
+rand 0.9.5
   Licence: MIT OR Apache-2.0
-  Source: https://crates.io/crates/rand_chacha/0.9.0
+  Source: https://crates.io/crates/rand/0.9.5
   Text: 101, 102, 103
 
 rand_chacha 0.3.1
@@ -662,14 +657,19 @@ rand_chacha 0.3.1
   Source: https://crates.io/crates/rand_chacha/0.3.1
   Text: 101, 49, 103
 
-rand_core 0.9.5
+rand_chacha 0.9.0
   Licence: MIT OR Apache-2.0
-  Source: https://crates.io/crates/rand_core/0.9.5
-  Text: 101, 104, 103
+  Source: https://crates.io/crates/rand_chacha/0.9.0
+  Text: 101, 102, 103
 
 rand_core 0.6.4
   Licence: MIT OR Apache-2.0
   Source: https://crates.io/crates/rand_core/0.6.4
+  Text: 101, 104, 103
+
+rand_core 0.9.5
+  Licence: MIT OR Apache-2.0
+  Source: https://crates.io/crates/rand_core/0.9.5
   Text: 101, 104, 103
 
 rand_distr 0.5.1
@@ -857,14 +857,14 @@ symphonia-utils-xiph 0.5.5
   Source: https://crates.io/crates/symphonia-utils-xiph/0.5.5
   Text: 98
 
-syn 3.0.10
-  Licence: MIT OR Apache-2.0
-  Source: https://crates.io/crates/syn/3.0.10
-  Text: 6, 3
-
 syn 2.0.119
   Licence: MIT OR Apache-2.0
   Source: https://crates.io/crates/syn/2.0.119
+  Text: 6, 3
+
+syn 3.0.10
+  Licence: MIT OR Apache-2.0
+  Source: https://crates.io/crates/syn/3.0.10
   Text: 6, 3
 
 sync_wrapper 1.0.3
@@ -1087,9 +1087,9 @@ windows-interface 0.59.3
   Source: https://crates.io/crates/windows-interface/0.59.3
   Text: 151, 152
 
-windows-link 0.101.0
+windows-link 0.1.3
   Licence: MIT OR Apache-2.0
-  Source: https://crates.io/crates/windows-link/0.101.0
+  Source: https://crates.io/crates/windows-link/0.1.3
   Text: 151, 152
 
 windows-link 0.2.1
@@ -1097,9 +1097,9 @@ windows-link 0.2.1
   Source: https://crates.io/crates/windows-link/0.2.1
   Text: 151, 152
 
-windows-link 0.1.3
+windows-link 0.101.0
   Licence: MIT OR Apache-2.0
-  Source: https://crates.io/crates/windows-link/0.1.3
+  Source: https://crates.io/crates/windows-link/0.101.0
   Text: 151, 152
 
 windows-numerics 0.2.0
@@ -1112,11 +1112,6 @@ windows-registry 0.101.0
   Source: https://crates.io/crates/windows-registry/0.101.0
   Text: 151, 152
 
-windows-result 0.101.0
-  Licence: MIT OR Apache-2.0
-  Source: https://crates.io/crates/windows-result/0.101.0
-  Text: 151, 152
-
 windows-result 0.1.2
   Licence: MIT OR Apache-2.0
   Source: https://crates.io/crates/windows-result/0.1.2
@@ -1127,14 +1122,19 @@ windows-result 0.3.4
   Source: https://crates.io/crates/windows-result/0.3.4
   Text: 151, 152
 
-windows-strings 0.101.0
+windows-result 0.101.0
   Licence: MIT OR Apache-2.0
-  Source: https://crates.io/crates/windows-strings/0.101.0
+  Source: https://crates.io/crates/windows-result/0.101.0
   Text: 151, 152
 
 windows-strings 0.4.2
   Licence: MIT OR Apache-2.0
   Source: https://crates.io/crates/windows-strings/0.4.2
+  Text: 151, 152
+
+windows-strings 0.101.0
+  Licence: MIT OR Apache-2.0
+  Source: https://crates.io/crates/windows-strings/0.101.0
   Text: 151, 152
 
 windows-sys 0.61.2
@@ -2182,7 +2182,7 @@ Text 10
 
 The MIT License (MIT)
 
-Copyright (c) 2025 Alice Maz, Marshall Pierce
+Copyright (c) 2015 Alice Maz
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -2208,7 +2208,7 @@ Text 11
 
 The MIT License (MIT)
 
-Copyright (c) 2015 Alice Maz
+Copyright (c) 2025 Alice Maz, Marshall Pierce
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -4419,7 +4419,7 @@ limitations under the License.
 Text 50
 ================================================================================
 
-Copyright (c) 2018-2025 The rust-random Project Developers
+Copyright (c) 2018-2024 The rust-random Project Developers
 Copyright (c) 2014 The Rust Project Developers
 
 Permission is hereby granted, free of charge, to any
@@ -4450,7 +4450,7 @@ DEALINGS IN THE SOFTWARE.
 Text 51
 ================================================================================
 
-Copyright (c) 2018-2026 The rust-random Project Developers
+Copyright (c) 2018-2025 The rust-random Project Developers
 Copyright (c) 2014 The Rust Project Developers
 
 Permission is hereby granted, free of charge, to any
@@ -4481,7 +4481,7 @@ DEALINGS IN THE SOFTWARE.
 Text 52
 ================================================================================
 
-Copyright (c) 2018-2024 The rust-random Project Developers
+Copyright (c) 2018-2026 The rust-random Project Developers
 Copyright (c) 2014 The Rust Project Developers
 
 Permission is hereby granted, free of charge, to any

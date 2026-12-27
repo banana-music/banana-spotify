@@ -5,6 +5,7 @@
 
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -19,8 +20,10 @@ use librespot_playback::{
 use tokio::runtime::Handle;
 
 use crate::free_account;
-use crate::output::{self, OutputProblem};
-use crate::protocol::{AddonMessage, ErrorCode, FailReason, MAX_DURATION_MS, PlaybackState};
+use crate::output::{self, DeviceSink, OutputProblem};
+use crate::protocol::{
+    AddonMessage, ErrorCode, FailReason, MAX_DURATION_MS, OutputDevice, PlaybackState,
+};
 use crate::spotify::parse_track_id;
 
 /// How often the player reports where it is while a track plays.
@@ -151,6 +154,19 @@ impl PlayTracker {
 
     pub fn stopped(&mut self) {
         self.current = None;
+    }
+
+    /// The play under way and where a new player takes it up: its id, its track, where it is and whether it is paused.
+    fn resume_point(&self) -> Option<(u32, SpotifyUri, u32, bool)> {
+        let id = self.current?;
+        let load = self.load.as_ref()?;
+        let heard = self.started && self.numbered.is_some_and(|(_, numbered)| numbered == id);
+        let position_ms = if heard {
+            self.position_ms
+        } else {
+            load.position_ms
+        };
+        Some((id, load.uri.clone(), position_ms, load.paused))
     }
 
     pub fn current(&self) -> Option<u32> {
@@ -305,13 +321,25 @@ fn lock(tracker: &Mutex<PlayTracker>) -> MutexGuard<'_, PlayTracker> {
 /// A `librespot` player on one session, with the `rodio` sink and `SoftMixer`.
 struct Output {
     session_id: String,
+    /// Kept to make the player again on another device.
+    session: Session,
+    runtime: Handle,
     player: Arc<Player>,
     mixer: Arc<SoftMixer>,
     tracker: Arc<Mutex<PlayTracker>>,
+    /// The device chosen in Banana when the player was made. None for the Windows default.
+    device: Option<OutputDevice>,
+    /// The chosen device could not be opened, so the player plays on the default.
+    fell_back: Arc<AtomicBool>,
 }
 
 impl Output {
-    fn new(session: Session, runtime: &Handle, events: Events) -> Result<Self, ErrorCode> {
+    fn new(
+        session: Session,
+        runtime: &Handle,
+        events: Events,
+        device: Option<OutputDevice>,
+    ) -> Result<Self, ErrorCode> {
         let backend = audio_backend::find(Some("rodio".to_owned())).ok_or(ErrorCode::Failed)?;
         let mixer =
             Arc::new(SoftMixer::open(MixerConfig::default()).map_err(|_| ErrorCode::Failed)?);
@@ -320,10 +348,21 @@ impl Output {
             ..PlayerConfig::default()
         };
         let session_id = session.session_id();
+        let kept = session.clone();
         let tracker = Arc::new(Mutex::new(PlayTracker::default()));
         let on_sink = Arc::clone(&tracker);
         let on_sink_events = Arc::clone(&events);
+        let fell_back = Arc::new(AtomicBool::new(false));
+        let on_sink_fell_back = Arc::clone(&fell_back);
+        let chosen = device.clone();
         let player = Player::new(config, session, mixer.get_soft_volume(), move || {
+            if let Some(chosen) = &chosen {
+                if let Some(sink) = DeviceSink::open(chosen) {
+                    return Box::new(sink);
+                }
+                // Gone, or held by another program for itself: the default, and the next play tries the device again.
+                on_sink_fell_back.store(true, Ordering::SeqCst);
+            }
             // The `rodio` sink panics when there is no usable output device, and the player's thread ends with it. The
             // output is tried before the player is made (`Playback::start`), so this is left for an output that went
             // away or was taken in between. Say so before the thread ends: otherwise the play would wait for Banana's
@@ -388,9 +427,13 @@ impl Output {
         });
         Ok(Self {
             session_id,
+            session: kept,
+            runtime: runtime.clone(),
             player,
             mixer,
             tracker,
+            device,
+            fell_back,
         })
     }
 }
@@ -418,8 +461,10 @@ pub struct Playback {
     percent: u8,
     output: Option<Output>,
     wanted: Option<Wanted>,
-    /// Tries the sound output before a player is made: [`output::check_default`], or a stand-in in tests.
-    check_output: fn() -> Result<(), OutputProblem>,
+    /// The output device chosen in Banana, or None for the Windows default.
+    device: Option<OutputDevice>,
+    /// Tries the sound output before a player is made: [`output::check`], or a stand-in in tests.
+    check_output: fn(Option<&OutputDevice>) -> Result<(), OutputProblem>,
 }
 
 impl Playback {
@@ -429,7 +474,8 @@ impl Playback {
             percent: 100,
             output: None,
             wanted: None,
-            check_output: output::check_default,
+            device: None,
+            check_output: output::check,
         }
     }
 
@@ -473,12 +519,19 @@ impl Playback {
             output.session_id != session.session_id()
                 || output.player.is_invalid()
                 || lock(&output.tracker).is_broken()
+                || output.device != self.device
+                || output.fell_back.load(Ordering::SeqCst)
         }) {
             self.stop_all();
             if !self.output_ready(id) {
                 return Ok(());
             }
-            self.output = Some(Output::new(session, runtime, Arc::clone(&self.events))?);
+            self.output = Some(Output::new(
+                session,
+                runtime,
+                Arc::clone(&self.events),
+                self.device.clone(),
+            )?);
         }
         let output = self.output.as_ref().ok_or(ErrorCode::Failed)?;
         output.mixer.set_volume(volume_percent_to_u16(self.percent));
@@ -504,23 +557,78 @@ impl Playback {
         Ok(())
     }
 
+    /// Where to play from now on: a device chosen in Banana, or None for the Windows default. True when a play is under
+    /// way on another output; [`Playback::move_output`] then takes it there. Otherwise the next play's player uses it.
+    pub fn set_output(&mut self, device: Option<OutputDevice>) -> bool {
+        self.device = device;
+        self.output.as_ref().is_some_and(|output| {
+            output.device != self.device && lock(&output.tracker).current().is_some()
+        })
+    }
+
+    /// Takes the play under way to a new player on the output [`Playback::set_output`] chose, where it was and paused or
+    /// playing as it was. Banana keeps hearing of it under the same id. Without a play under way the player is let go,
+    /// and the next play makes one.
+    pub fn move_output(&mut self) {
+        let Some(output) = &self.output else {
+            return;
+        };
+        if output.device == self.device {
+            return;
+        }
+        let resume = lock(&output.tracker).resume_point();
+        let (session, runtime) = (output.session.clone(), output.runtime.clone());
+        self.drop_output();
+        let Some((id, uri, position_ms, paused)) = resume else {
+            return;
+        };
+        if !self.output_ready(id) {
+            return;
+        }
+        let made = Output::new(
+            session,
+            &runtime,
+            Arc::clone(&self.events),
+            self.device.clone(),
+        );
+        let Ok(output) = made else {
+            (self.events)(AddonMessage::Playback {
+                id,
+                state: PlaybackState::Failed,
+                position_ms: 0,
+                duration_ms: None,
+                reason: None,
+            });
+            return;
+        };
+        output.mixer.set_volume(volume_percent_to_u16(self.percent));
+        lock(&output.tracker).loaded_from(
+            id,
+            uri.clone(),
+            position_ms,
+            paused,
+            free_account::keys_refused(),
+        );
+        output.player.load(uri, !paused, position_ms);
+        self.output = Some(output);
+    }
+
     /// Whether Windows' sound output takes a stream now, for a new player. When it is busy or missing, play `id` fails with
     /// the reason and no player is kept, so the next play or Retry asks Windows again and finds the output the listener
     /// picked since. Any other problem leaves it to the player, which tries more formats than this check (and its caught
     /// panic still fails the play).
     ///
     /// A busy output is asked again a few times first: Banana's own player can still be letting go of an output it held
-    /// for itself (exclusive mode) when the first Spotify song after a local one comes.
+    /// for itself (exclusive mode) when the first Spotify song after a local one comes. That goes for the device chosen in
+    /// Banana too, which Banana names on purpose while its own stream holds it. Only when that device is still busy, or
+    /// is gone, does the player use the default, which is then asked the same way.
     fn output_ready(&mut self, id: u32) -> bool {
-        let mut checked = (self.check_output)();
-        for _ in 0..BUSY_TRIES {
-            if checked != Err(OutputProblem::Busy) {
-                break;
-            }
-            thread::sleep(BUSY_PAUSE);
-            checked = (self.check_output)();
+        if let Some(chosen) = self.device.clone()
+            && matches!(self.ask(Some(&chosen)), Ok(()) | Err(OutputProblem::Other))
+        {
+            return true;
         }
-        match checked {
+        match self.ask(None) {
             Ok(()) | Err(OutputProblem::Other) => true,
             Err(problem) => {
                 (self.events)(AddonMessage::Playback {
@@ -533,6 +641,19 @@ impl Playback {
                 false
             }
         }
+    }
+
+    /// [`Playback::check_output`] for `device`, or the default without one, asked again while it is busy.
+    fn ask(&self, device: Option<&OutputDevice>) -> Result<(), OutputProblem> {
+        let mut checked = (self.check_output)(device);
+        for _ in 0..BUSY_TRIES {
+            if checked != Err(OutputProblem::Busy) {
+                break;
+            }
+            thread::sleep(BUSY_PAUSE);
+            checked = (self.check_output)(device);
+        }
+        checked
     }
 
     /// The play that waits for its session, when `id` is that play.
@@ -593,6 +714,11 @@ impl Playback {
 
     pub fn stop_all(&mut self) {
         self.wanted = None;
+        self.drop_output();
+    }
+
+    /// Stops the player and lets it go. A play that waits for its session still waits.
+    fn drop_output(&mut self) {
         if let Some(output) = self.output.take() {
             lock(&output.tracker).stopped();
             output.player.stop();
@@ -696,6 +822,91 @@ mod tests {
     }
 
     #[test]
+    fn a_play_moved_to_another_device_starts_where_it_was_last_heard_or_was_asked_to_start() {
+        let mut tracker = PlayTracker::default();
+        tracker.loaded_from(3, uri(), 5_000, false, 0);
+        let at = |tracker: &PlayTracker| {
+            tracker
+                .resume_point()
+                .map(|(id, _, position_ms, paused)| (id, position_ms, paused))
+        };
+        assert_eq!(at(&tracker), Some((3, 5_000, false)));
+        tracker.event(&numbered(1));
+        tracker.event(&playing(1, 61_000));
+        tracker.set_paused(3, true);
+        assert_eq!(at(&tracker), Some((3, 61_000, true)));
+        tracker.stopped();
+        assert_eq!(at(&tracker), None);
+    }
+
+    #[test]
+    fn a_busy_chosen_device_is_asked_again_like_the_default_before_the_default_is_used() {
+        use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+        static CHOSEN: AtomicU32 = AtomicU32::new(0);
+        static DEFAULT: AtomicU32 = AtomicU32::new(0);
+        let mut playback = playback();
+        playback.set_output(Some(OutputDevice {
+            name: "Monitor".into(),
+            nth: 1,
+        }));
+        // Busy twice, as while Banana's own exclusive stream lets go, then free: the chosen device, never the default.
+        playback.check_output = |device| {
+            let counter = if device.is_some() { &CHOSEN } else { &DEFAULT };
+            if device.is_some() && counter.fetch_add(1, SeqCst) < 2 {
+                Err(OutputProblem::Busy)
+            } else {
+                Ok(())
+            }
+        };
+        assert!(playback.output_ready(1));
+        assert_eq!((CHOSEN.load(SeqCst), DEFAULT.load(SeqCst)), (3, 0));
+
+        // Still busy after every try: the default.
+        static HELD: AtomicU32 = AtomicU32::new(0);
+        playback.check_output = |device| match device {
+            Some(_) => {
+                HELD.fetch_add(1, SeqCst);
+                Err(OutputProblem::Busy)
+            }
+            None => Ok(()),
+        };
+        assert!(playback.output_ready(2));
+        assert_eq!(HELD.load(SeqCst), BUSY_TRIES + 1);
+
+        // Gone: the default at once.
+        static GONE: AtomicU32 = AtomicU32::new(0);
+        playback.check_output = |device| match device {
+            Some(_) => {
+                GONE.fetch_add(1, SeqCst);
+                Err(OutputProblem::Missing)
+            }
+            None => Ok(()),
+        };
+        assert!(playback.output_ready(3));
+        assert_eq!(GONE.load(SeqCst), 1);
+    }
+
+    #[test]
+    fn the_output_check_asks_about_the_chosen_device_and_a_choice_without_a_play_moves_nothing() {
+        let mut playback = playback();
+        let monitor = OutputDevice {
+            name: "Monitor".into(),
+            nth: 1,
+        };
+        // Nothing plays: the next play's player takes the device.
+        assert!(!playback.set_output(Some(monitor)));
+        playback.check_output = |device| match device {
+            Some(OutputDevice { nth: 1, .. }) => Ok(()),
+            _ => Err(OutputProblem::Missing),
+        };
+        assert!(playback.output_ready(1));
+        assert!(!playback.set_output(None));
+        assert!(!playback.output_ready(2));
+        playback.move_output();
+        assert!(playback.output.is_none());
+    }
+
+    #[test]
     fn controls_for_a_play_that_waits_for_its_session_are_kept_for_its_start() {
         let mut playback = playback();
         assert_eq!(playback.want(1, TRACK, 4_000), Ok(()));
@@ -764,20 +975,20 @@ mod tests {
             duration_ms: None,
             reason,
         };
-        playback.check_output = || Err(OutputProblem::Busy);
+        playback.check_output = |_| Err(OutputProblem::Busy);
         assert!(!playback.output_ready(1));
-        playback.check_output = || Err(OutputProblem::Missing);
+        playback.check_output = |_| Err(OutputProblem::Missing);
         assert!(!playback.output_ready(2));
         // Anything else is left to the player, which tries more formats.
-        playback.check_output = || Err(OutputProblem::Other);
+        playback.check_output = |_| Err(OutputProblem::Other);
         assert!(playback.output_ready(3));
         // The listener picked another output: the next try finds it, and no player was kept from before.
-        playback.check_output = || Ok(());
+        playback.check_output = |_| Ok(());
         assert!(playback.output_ready(4));
         assert!(playback.output.is_none());
         // An output that is busy only for a moment, as when Banana's own player lets go of it: the play goes on.
         static CHECKS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        playback.check_output = || {
+        playback.check_output = |_| {
             if CHECKS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 2 {
                 Err(OutputProblem::Busy)
             } else {
