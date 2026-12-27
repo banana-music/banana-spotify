@@ -44,18 +44,28 @@ pub fn has_profile(owner: &str) -> bool {
     owner != SPOTIFY
 }
 
+/// Hangul fillers that take no space and still count as letters. Left out of a name, as the other invisible characters are.
+fn is_filler(c: char) -> bool {
+    matches!(c, '\u{115F}' | '\u{1160}' | '\u{3164}' | '\u{FFA0}')
+}
+
 /// Whether `name` reads as Spotify's own: in any case, and with spaces, marks or invisible characters in it.
 fn passes_for_spotify(name: &str) -> bool {
-    let letters: String = name.chars().filter(|c| c.is_alphanumeric()).collect();
+    let letters: String = name
+        .chars()
+        .filter(|c| c.is_alphanumeric() && !is_filler(*c))
+        .collect();
     letters.eq_ignore_ascii_case(SPOTIFY)
 }
 
 /// What a playlist of `owner` says it is by, when its profile gave `name`. Only Spotify's own account is `spotify`, which
-/// Banana shows as Spotify. Someone who calls themselves that gets no name, so that nobody passes for it.
+/// Banana shows as Spotify. Someone who calls themselves that gets no name, so that nobody passes for it. A name made of
+/// invisible characters is the same as no name.
 pub fn shown_owner(owner: &str, name: Option<String>) -> String {
     if !has_profile(owner) {
         return SPOTIFY.to_owned();
     }
+    let name = name.and_then(|name| sanitize_display(&name));
     name.filter(|name| !passes_for_spotify(name))
         .unwrap_or_else(|| UNNAMED.to_owned())
 }
@@ -125,6 +135,12 @@ mod tests {
         assert_eq!(shown_owner(CODE, Some("Ana".into())), "Ana");
         assert_eq!(shown_owner(CODE, None), "Spotify");
         assert_eq!(shown_owner("spotify", None), "spotify");
+        let fillers = "\u{115F}\u{1160}\u{3164}\u{FFA0}";
+        assert_eq!(shown_owner(CODE, Some(fillers.into())), "Spotify");
+        assert_eq!(
+            shown_owner(CODE, Some(format!("Spot{fillers}ify"))),
+            "Spotify"
+        );
     }
 
     #[test]
@@ -138,6 +154,10 @@ mod tests {
             "spotify\u{200d}",
             "S p o t i f y",
             "Spotify.",
+            "Spot\u{115F}ify",
+            "Spot\u{1160}ify",
+            "Spot\u{3164}ify",
+            "Spot\u{FFA0}ify",
         ] {
             let profile = format!(r#"{{"name":"{name}"}}"#);
             let read = parse(CODE, profile.as_bytes());

@@ -493,6 +493,9 @@ impl SpotifyHttp for RealSpotifyHttp {
 pub struct SpotifyClient<H> {
     http: H,
     memory: Arc<Memory>,
+    /// A Banana that names `coverOnly`. Playlist owners are then people's names. Any other Banana is sent the username,
+    /// and no profile is read.
+    names: bool,
 }
 
 impl<H: SpotifyHttp> SpotifyClient<H> {
@@ -500,6 +503,7 @@ impl<H: SpotifyHttp> SpotifyClient<H> {
         Self {
             http,
             memory: Arc::default(),
+            names: false,
         }
     }
 
@@ -640,14 +644,13 @@ impl<H: SpotifyHttp> SpotifyClient<H> {
         }
     }
 
-    /// The name to show for the account `username`, from its public profile. Each profile is read once, also one without a name;
-    /// only one that did not come is asked for again. `account` is as for [`Self::page`].
+    /// The name to show for the account `username`, from its public profile. A profile that comes is kept, also one with
+    /// nothing to show, and is not asked for again. A request that fails is not kept, so the next open of a playlist by
+    /// that owner asks again. A 429 still waits out the time Spotify named, as for every other request. `account` is as
+    /// for [`Self::page`].
     pub fn name(&self, username: &str, account: u64, access: &Access) -> Option<String> {
         if let Some(known) = self.memory.name(username) {
             return known;
-        }
-        if self.memory.refused(Service::Profile, Instant::now()) {
-            return None;
         }
         let path = people::profile_path(username)?;
         let url = Url::parse(&access.base_url).ok()?.join(&path).ok()?;
@@ -656,11 +659,8 @@ impl<H: SpotifyHttp> SpotifyClient<H> {
             .ok()?;
         let name = match response.status {
             200 => people::parse(username, &response.body),
+            // There is no profile. That is not a failed request.
             404 => None,
-            400 | 401 | 403 | 412 => {
-                self.memory.refuse(Service::Profile, Instant::now());
-                return None;
-            }
             _ => return None,
         };
         self.memory.keep_name(account, username, name.clone());
@@ -810,10 +810,13 @@ impl<H: SpotifyHttp> SpotifyClient<H> {
             answer => answer?,
         };
         let mut list = playlists::parse_rootlist(&body, from)?;
-        // The list waits for no name and asks for none: only a playlist that is opened shows its owner.
-        for one in &mut list.playlists {
-            let name = self.memory.name(&one.artist).flatten();
-            one.artist = people::shown_owner(&one.artist, name);
+        // The list waits for no name and asks for none: only a playlist that is opened shows its owner. An older Banana
+        // is sent the username, which is what the list already holds.
+        if self.names {
+            for one in &mut list.playlists {
+                let name = self.memory.name(&one.artist).flatten();
+                one.artist = people::shown_owner(&one.artist, name);
+            }
         }
         let mut incomplete = list.incomplete;
         let next = match list.next {
@@ -833,23 +836,30 @@ impl<H: SpotifyHttp> SpotifyClient<H> {
         Ok((list.playlists, next, incomplete))
     }
 
-    /// A playlist's page: what it is and its first songs. The rest come a page at a time ([`Self::playlist_tracks`]). `ask_name`
-    /// gets the owner's username and asks for the name beside the songs; what it gives back is called once they are here. It is
-    /// called only for a playlist that is `opened`: any other, such as one read for its picture, shows a name already known.
+    /// A playlist's page: what it is and its first songs. The rest come a page at a time ([`Self::playlist_tracks`]).
+    /// `listener` is the signed-in account. `ask_name` gets the owner's username and asks for the name beside the songs;
+    /// what it gives back is called once they are here. It is called only for a playlist that is `opened`, and never for
+    /// the listener's own: that profile is read once, after Connect. Any other playlist, such as one read for its picture,
+    /// shows a name already known. An older Banana is sent the username and asks for no name.
     pub fn playlist<N: FnOnce() -> Option<String>>(
         &self,
         uri: &str,
         access: &Access,
         opened: bool,
+        listener: &str,
         ask_name: impl FnOnce(&str) -> N,
     ) -> Result<(Release, Vec<Track>), SpotifyFailure> {
         let path = playlists::playlist_path(uri).ok_or_else(SpotifyFailure::unsupported)?;
         let found = playlists::parse_playlist(&self.playlist_service(&path, access)?, uri)?;
         let (first, _) = playlists::cut(&found.tracks, 0);
         let mut release = found.release;
-        let asks = opened && people::has_profile(&release.artist);
+        let own = clean_text(listener).as_deref() == Some(release.artist.as_str());
+        let asks = self.names && opened && !own && people::has_profile(&release.artist);
         let name = asks.then(|| ask_name(&release.artist));
         let songs = self.songs(&first, access)?;
+        if !self.names {
+            return Ok((release, songs));
+        }
         let name = match name {
             Some(name) => name(),
             None => self.memory.name(&release.artist).flatten(),
@@ -1097,21 +1107,27 @@ pub(crate) fn joined_credits<'a>(
 }
 
 /// Characters that change how text around them is shown without showing themselves: direction overrides and isolates,
-/// zero-width spaces, the soft hyphen and the byte order mark. A name anyone can write (a playlist's) must not turn the
-/// text after it around in Banana, so they are left out. The zero-width non-joiner and joiner (U+200C, U+200D) stay: they
-/// hold joined emoji together and are part of how Persian and Indic names are spelled.
+/// zero-width spaces, the soft hyphen, the byte order mark, and the four Hangul fillers that take no space and still
+/// count as letters (U+115F, U+1160, U+3164, U+FFA0). A name anyone can write (a playlist's) must not turn the text
+/// after it around in Banana, or pass for Spotify's name by hiding letters in it, so they are left out. The zero-width
+/// non-joiner and joiner (U+200C, U+200D) stay: they hold joined emoji together and are part of how Persian and Indic
+/// names are spelled.
 fn is_hidden_format(c: char) -> bool {
     matches!(
         c,
         '\u{00AD}'
             | '\u{061C}'
+            | '\u{115F}'
+            | '\u{1160}'
             | '\u{180E}'
             | '\u{200B}'
             | '\u{200E}'..='\u{200F}'
             | '\u{202A}'..='\u{202E}'
             | '\u{2060}'..='\u{2064}'
             | '\u{2066}'..='\u{206F}'
+            | '\u{3164}'
             | '\u{FEFF}'
+            | '\u{FFA0}'
             | '\u{FFF9}'..='\u{FFFB}'
     )
 }
@@ -1420,10 +1436,12 @@ impl Lookups {
             .memory
             .may_ask(Service::Metadata, Instant::now())?;
         let access = self.access(true)?;
-        self.client.playlist(uri, &access, opened, |owner| {
-            let name = self.ask_name(owner);
-            move || owner_name(name?)
-        })
+        let listener = self.session.username();
+        self.client
+            .playlist(uri, &access, opened, &listener, |owner| {
+                let name = self.ask_name(owner);
+                move || owner_name(name?)
+            })
     }
 
     fn ask_name(&self, username: &str) -> Option<mpsc::Receiver<Option<String>>> {
@@ -1509,13 +1527,16 @@ impl SpotifyRuntime {
             .map_err(|err| format!("tokio runtime init: {err}"))?;
         let http = RealSpotifyHttp::new(rt.handle().clone())
             .map_err(|_| "http client init failed".to_string())?;
+        let reads_profiles = Features::from_env().cover_only;
+        let mut client = SpotifyClient::new(http);
+        client.names = reads_profiles;
         Ok(Self {
             rt,
             account,
-            client: SpotifyClient::new(http),
+            client,
             session: None,
             pending: None,
-            reads_profiles: Features::from_env().cover_only,
+            reads_profiles,
         })
     }
 
@@ -1524,15 +1545,18 @@ impl SpotifyRuntime {
     }
 
     /// Returns `(signed_in, display_name)` using the live session when active, otherwise checking
-    /// reusable `librespot` credentials stored inside `BANANA_ADDON_DATA`. There is no name before the profile was read, and
-    /// the username never stands in for it.
+    /// reusable `librespot` credentials stored inside `BANANA_ADDON_DATA`. A Banana that names `coverOnly` is shown the
+    /// profile name, and nothing until that profile was read. Any other Banana is shown the username.
     pub fn account_status(&self) -> (bool, Option<String>) {
         let live = self.session.as_ref().filter(|live| !live.is_invalid());
         let username = live
             .map(Session::username)
             .or_else(|| self.account.cached_username());
         match username {
-            Some(username) => (true, self.client.memory.name(&username).flatten()),
+            Some(username) if self.reads_profiles => {
+                (true, self.client.memory.name(&username).flatten())
+            }
+            Some(username) => (true, sanitize_display(&username)),
             None => (false, None),
         }
     }
@@ -1562,7 +1586,14 @@ impl SpotifyRuntime {
         }
         if self.account.load_credentials().is_some() {
             match self.connected_session() {
-                Ok(session) => return Ok(AccountView::signed_in(self.own_name(session))),
+                Ok(session) => {
+                    let display = if self.reads_profiles {
+                        self.own_name(session)
+                    } else {
+                        sanitize_display(&session.username())
+                    };
+                    return Ok(AccountView::signed_in(display));
+                }
                 // Spotify refused the stored sign-in, which is forgotten now: a new one starts below.
                 Err(failure) if failure.code == ErrorCode::SignedOut => {}
                 Err(failure) => return Err(failure),
@@ -1971,7 +2002,9 @@ mod tests {
         let client = SpotifyClient::new(http);
         let account = client.memory.account();
         let uri = playlist(1);
-        let (release, _) = client.playlist(&uri, &access(), true, |_| || None).unwrap();
+        let (release, _) = client
+            .playlist(&uri, &access(), true, "nate", |_| || None)
+            .unwrap();
         assert_eq!(
             (release.title.as_str(), release.track_count),
             ("Drive", Some(60))
@@ -1992,7 +2025,7 @@ mod tests {
             .unwrap();
         assert_eq!(next, None, "the last ten");
         let gone = client
-            .playlist(&playlist(3), &access(), true, |_| || None)
+            .playlist(&playlist(3), &access(), true, "nate", |_| || None)
             .unwrap_err();
         assert_eq!(gone.code, ErrorCode::NotFound);
         let urls = client.http.urls();
@@ -2054,25 +2087,31 @@ mod tests {
         };
         let http = FakeHttp::default()
             .then(200, all())
-            // Read for its picture.
+            // The listener's own playlist, opened. No profile: that is read once, after Connect.
             .then(200, page(CODE))
             .then(200, no_details())
-            .then(200, page(CODE))
+            // Someone else, read for the picture.
+            .then(200, page("someone"))
+            .then(200, no_details())
+            // Opened: the profile, then the songs.
+            .then(200, page("someone"))
             .then(200, r#"{"name":"Ana Silva"}"#)
             .then(200, no_details())
-            // Opened again, then read for its picture again: the profile is known.
-            .then(200, page(CODE))
+            // Opened again, then read for the picture again: the profile is known.
+            .then(200, page("someone"))
             .then(200, no_details())
-            .then(200, page(CODE))
+            .then(200, page("someone"))
             .then(200, no_details())
             // Spotify's own account has no profile to read.
             .then(200, page("spotify"))
             .then(200, no_details())
             // A name that is late.
-            .then(200, page("someone"))
+            .then(200, page("late"))
             .then(200, no_details())
+            .then(200, all())
             .then(200, all());
-        let client = SpotifyClient::new(http);
+        let mut client = SpotifyClient::new(http);
+        client.names = true;
         let account = client.memory.account();
         let owners = || -> Vec<String> {
             let (list, ..) = client.playlists(None, account, CODE, &access()).unwrap();
@@ -2084,7 +2123,7 @@ mod tests {
                 move || name
             };
             let (release, _) = client
-                .playlist(&playlist(1), &access(), opened, ask)
+                .playlist(&playlist(1), &access(), opened, CODE, ask)
                 .unwrap();
             release.artist
         };
@@ -2096,30 +2135,106 @@ mod tests {
         };
         assert_eq!(owners(), ["Spotify", "Spotify", "spotify"], "no code");
         assert_eq!(client.http.urls().len(), 1, "the list asks for no profile");
+        assert_eq!(read(true), "Spotify", "the listener's own, before Connect");
+        assert_eq!(profiles(), 0, "that profile is not read here");
         assert_eq!(read(false), "Spotify");
         assert_eq!(profiles(), 0, "nobody opened it");
         assert_eq!(read(true), "Ana Silva");
         assert_eq!(profiles(), 1);
         assert!(
-            client.http.urls()[4]
-                .contains(&format!("spotify.com/user-profile-view/v3/profile/{CODE}?")),
+            client
+                .http
+                .urls()
+                .iter()
+                .any(|url| url.contains("profile/someone?")),
             "{}",
-            client.http.urls()[4]
+            client.http.urls().join("\n")
+        );
+        assert!(
+            client
+                .http
+                .urls()
+                .iter()
+                .all(|url| !url.contains(&format!("profile/{CODE}"))),
+            "the listener's profile stays for Connect"
         );
         assert_eq!(read(true), "Ana Silva");
         assert_eq!(read(false), "Ana Silva", "a name already known");
         assert_eq!(read(true), "spotify");
         assert_eq!(profiles(), 1, "each profile is read once");
         let (late, _) = client
-            .playlist(&playlist(2), &access(), true, |_| || None)
+            .playlist(&playlist(2), &access(), true, CODE, |_| || None)
             .unwrap();
         assert_eq!(late.artist, "Spotify");
-        assert_eq!(owners(), ["Ana Silva", "Spotify", "spotify"]);
-        assert_eq!(client.http.urls().len(), 15);
+        assert_eq!(owners(), ["Spotify", "Ana Silva", "spotify"]);
+        // A name kept after Connect is the one Settings shows, so the page names nobody.
+        client
+            .memory
+            .keep_name(account, CODE, Some("Ana Silva".into()));
+        assert_eq!(owners(), ["Ana Silva", "Ana Silva", "spotify"]);
+        assert_eq!(profiles(), 1, "no second read of the listener");
         client.memory.sign_out();
         assert_eq!(client.memory.name(CODE), None);
+        assert_eq!(client.memory.name("someone"), None);
         client.memory.keep_name(account, CODE, Some("late".into()));
         assert_eq!(client.memory.name(CODE), None, "of the account before");
+    }
+
+    /// An older Banana never names `coverOnly`, so owners stay the username and no profile is read.
+    #[test]
+    fn an_older_banana_is_shown_the_username_and_reads_no_profile() {
+        use crate::playlists::tests::{answer, meta, playlist};
+        use librespot_protocol::playlist4_external::{ListAttributes, SelectedListContent};
+        use protobuf::Message;
+        let page = |owner: &str| {
+            let song = ["spotify:track:0000000000000000000001".to_owned()];
+            let mut list =
+                SelectedListContent::parse_from_bytes(&answer(&song, Vec::new(), 1)).unwrap();
+            let mut attributes = ListAttributes::new();
+            attributes.set_name("Drive".into());
+            list.attributes = Some(attributes).into();
+            list.set_owner_username(owner.into());
+            list.write_to_bytes().unwrap()
+        };
+        let http = FakeHttp::default()
+            .then(
+                200,
+                answer(
+                    &[playlist(1), playlist(2), playlist(3)],
+                    vec![
+                        meta("A", CODE, 1, &[]),
+                        meta("B", "someone", 1, &[]),
+                        meta("C", "spotify", 1, &[]),
+                    ],
+                    3,
+                ),
+            )
+            .then(200, page("someone"))
+            .then(200, no_details())
+            .then(200, page(CODE))
+            .then(200, no_details());
+        let client = SpotifyClient::new(http);
+        let account = client.memory.account();
+        let (list, ..) = client.playlists(None, account, CODE, &access()).unwrap();
+        let artists: Vec<_> = list.into_iter().map(|one| one.artist).collect();
+        assert_eq!(artists, [CODE, "someone", "spotify"]);
+        let open = |owner: &str| {
+            let (release, _) = client
+                .playlist(&playlist(1), &access(), true, CODE, |_| {
+                    || panic!("an older Banana asks for no profile")
+                })
+                .unwrap();
+            assert_eq!(release.artist, owner);
+        };
+        open("someone");
+        open(CODE);
+        assert!(
+            client
+                .http
+                .urls()
+                .iter()
+                .all(|url| !url.contains("/user-profile-view/"))
+        );
     }
 
     #[test]
@@ -2187,11 +2302,25 @@ mod tests {
         let song = ["spotify:track:0000000000000000000001".to_owned()];
         assert!(client.songs(&song, &access()).is_ok(), "the lists go on");
 
-        let refusing = SpotifyClient::new(FakeHttp::default().then(403, ""));
+        let refusing = SpotifyClient::new(
+            FakeHttp::default()
+                .then(403, "")
+                .then(403, "")
+                .then(403, ""),
+        );
         for who in ["a", "b", "a"] {
             assert_eq!(refusing.name(who, 0, &access()), None);
+            assert_eq!(
+                refusing.memory.name(who),
+                None,
+                "a failed request is not kept"
+            );
         }
-        assert_eq!(refusing.http.urls().len(), 1, "left alone for a while");
+        assert_eq!(
+            refusing.http.urls().len(),
+            3,
+            "the next open of that owner asks again"
+        );
     }
 
     #[test]
@@ -2204,12 +2333,34 @@ mod tests {
         paths.librespot_cache().unwrap().save_credentials(&made_up);
         let mut runtime =
             SpotifyRuntime::with_account_store(AccountStore::with_paths(paths)).unwrap();
+        runtime.reads_profiles = true;
         assert_eq!(runtime.status(), AccountView::signed_in(None));
         let memory = Arc::clone(&runtime.client.memory);
         memory.keep_name(memory.account(), CODE, Some("Ana Silva".into()));
         assert_eq!(
             runtime.status(),
             AccountView::signed_in(Some("Ana Silva".into()))
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_older_banana_shows_the_username_and_not_a_kept_name() {
+        let dir = std::env::temp_dir().join(format!("banana-spotify-user-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let paths = AddonPaths::new(dir.clone()).unwrap();
+        let made_up = Credentials::with_password(CODE, "made-up");
+        paths.librespot_cache().unwrap().save_credentials(&made_up);
+        let mut runtime =
+            SpotifyRuntime::with_account_store(AccountStore::with_paths(paths)).unwrap();
+        assert!(!runtime.reads_profiles);
+        assert_eq!(runtime.status(), AccountView::signed_in(Some(CODE.into())));
+        let memory = Arc::clone(&runtime.client.memory);
+        memory.keep_name(memory.account(), CODE, Some("Ana Silva".into()));
+        assert_eq!(
+            runtime.status(),
+            AccountView::signed_in(Some(CODE.into())),
+            "the username stands, and a profile is not read"
         );
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2249,6 +2400,12 @@ mod tests {
             Some("Road trips")
         );
         assert_eq!(clean_text("\u{200B}\u{202E}"), None, "nothing left to show");
+        let fillers = "\u{115F}\u{1160}\u{3164}\u{FFA0}";
+        assert_eq!(clean_text(fillers), None, "hangul fillers show nothing");
+        assert_eq!(
+            clean_text(&format!("Spot{fillers}ify")).as_deref(),
+            Some("Spotify")
+        );
         // The joiners stay: a family emoji and a Persian word with a zero-width non-joiner keep their spelling.
         let family = "Mix \u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
         assert_eq!(clean_text(family).as_deref(), Some(family));
@@ -2545,6 +2702,7 @@ mod tests {
         let client = SpotifyClient {
             http: FakeHttp::default().then(status, PATHFINDER_SONG),
             memory: Arc::clone(&runtime.client.memory),
+            names: false,
         };
         let access = Access {
             session: client.memory.session(),
@@ -2652,7 +2810,7 @@ mod tests {
         let account = client.memory.account();
         for _ in 0..2 {
             let refused = client
-                .playlist(&uri, &access(), false, |_| || None)
+                .playlist(&uri, &access(), false, "nate", |_| || None)
                 .unwrap_err();
             assert_eq!(refused.code, ErrorCode::Unsupported);
         }

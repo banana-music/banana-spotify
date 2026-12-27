@@ -307,6 +307,55 @@ fn eof_after_hello_exits_cleanly_and_bad_frame_fails() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A stored sign-in, with no trip to Spotify. An older Banana is shown the username. One that names `coverOnly` is shown
+/// nothing until the profile is read, which is after Connect. Playlist owners for both are covered beside `SpotifyClient`.
+#[test]
+fn a_stored_sign_in_shows_the_username_unless_profiles_are_read() {
+    use banana_spotify::spotify::AddonPaths;
+    use librespot_core::authentication::Credentials;
+
+    let username = "listener";
+    let marked = HELLO_REPLY.replace("\"}", "\",\"coverOnly\":true}");
+    for (features, hello, status) in [
+        (
+            "",
+            HELLO_REPLY,
+            r#"{"type":"account","id":1,"signedIn":true,"display":"listener"}"#,
+        ),
+        (
+            "coverOnly",
+            marked.as_str(),
+            r#"{"type":"account","id":1,"signedIn":true}"#,
+        ),
+    ] {
+        let dir = std::env::temp_dir().join(format!(
+            "banana-spotify-stored-{}-{}",
+            features.len(),
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = AddonPaths::new(dir.clone()).unwrap();
+        paths
+            .librespot_cache()
+            .unwrap()
+            .save_credentials(&Credentials::with_password(username, "made-up"));
+
+        let mut child = start_for(&dir, features);
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        send(
+            &mut stdin,
+            r#"{"type":"hello","protocol":1,"banana":"0.1.0"}"#,
+        );
+        assert_eq!(recv(&mut stdout), hello);
+        send(&mut stdin, r#"{"type":"account","id":1,"action":"status"}"#);
+        assert_eq!(recv(&mut stdout), status, "{features}");
+        send(&mut stdin, r#"{"type":"shutdown"}"#);
+        assert!(child.wait().unwrap().success());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// A clean Windows has no Visual C++ runtime, and a program that needs it does not start there. `RUSTFLAGS` in the
 /// environment replaces `.cargo/config.toml`, so the finished program is what counts.
 #[test]
