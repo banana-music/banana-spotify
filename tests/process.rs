@@ -393,7 +393,7 @@ fn the_quality_is_taken_without_an_answer() {
     send(&mut stdin, r#"{"type":"account","id":4,"action":"status"}"#);
     assert_eq!(
         recv(&mut stdout),
-        r#"{"type":"account","id":4,"signedIn":false}"#
+        r#"{"type":"account","id":4,"signedIn":false,"needs":"premium"}"#
     );
     send(&mut stdin, r#"{"type":"shutdown"}"#);
     assert!(child.wait().unwrap().success());
