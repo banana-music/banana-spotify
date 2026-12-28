@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use librespot_core::{Session, SpotifyUri};
 use librespot_playback::{
     audio_backend,
-    config::{AudioFormat, PlayerConfig},
+    config::{AudioFormat, Bitrate, PlayerConfig},
     mixer::{Mixer, MixerConfig, softmixer::SoftMixer},
     player::{Player, PlayerEvent},
 };
@@ -56,6 +56,16 @@ pub type Events = Arc<dyn Fn(AddonMessage) + Send + Sync>;
 pub fn volume_percent_to_u16(percent: u8) -> u16 {
     let clamped = u32::from(percent.min(100));
     u16::try_from((clamped * u32::from(u16::MAX) + 50) / 100).unwrap_or(u16::MAX)
+}
+
+/// What `librespot` calls the most kbps Banana asked for. For another number, the 160 it plays by itself. A song that lacks
+/// the chosen one plays in the next best it has.
+fn bitrate(kbps: u16) -> Bitrate {
+    match kbps {
+        96 => Bitrate::Bitrate96,
+        320 => Bitrate::Bitrate320,
+        _ => Bitrate::Bitrate160,
+    }
 }
 
 /// Matches `librespot` player events to Banana's play ids.
@@ -305,17 +315,25 @@ fn lock(tracker: &Mutex<PlayTracker>) -> MutexGuard<'_, PlayTracker> {
 /// A `librespot` player on one session, with the `rodio` sink and `SoftMixer`.
 struct Output {
     session_id: String,
+    /// The quality its player was made with, which a player keeps.
+    kbps: u16,
     player: Arc<Player>,
     mixer: Arc<SoftMixer>,
     tracker: Arc<Mutex<PlayTracker>>,
 }
 
 impl Output {
-    fn new(session: Session, runtime: &Handle, events: Events) -> Result<Self, ErrorCode> {
+    fn new(
+        session: Session,
+        runtime: &Handle,
+        events: Events,
+        kbps: u16,
+    ) -> Result<Self, ErrorCode> {
         let backend = audio_backend::find(Some("rodio".to_owned())).ok_or(ErrorCode::Failed)?;
         let mixer =
             Arc::new(SoftMixer::open(MixerConfig::default()).map_err(|_| ErrorCode::Failed)?);
         let config = PlayerConfig {
+            bitrate: bitrate(kbps),
             position_update_interval: Some(POSITION_INTERVAL),
             ..PlayerConfig::default()
         };
@@ -388,6 +406,7 @@ impl Output {
         });
         Ok(Self {
             session_id,
+            kbps,
             player,
             mixer,
             tracker,
@@ -416,6 +435,8 @@ struct Wanted {
 pub struct Playback {
     events: Events,
     percent: u8,
+    /// The most kbps to ask Spotify for. 160 until Banana says, as before it could.
+    kbps: u16,
     output: Option<Output>,
     wanted: Option<Wanted>,
     /// Tries the sound output before a player is made: [`output::check_default`], or a stand-in in tests.
@@ -427,6 +448,7 @@ impl Playback {
         Self {
             events,
             percent: 100,
+            kbps: 160,
             output: None,
             wanted: None,
             check_output: output::check_default,
@@ -471,6 +493,7 @@ impl Playback {
         };
         if self.output.as_ref().is_none_or(|output| {
             output.session_id != session.session_id()
+                || output.kbps != self.kbps
                 || output.player.is_invalid()
                 || lock(&output.tracker).is_broken()
         }) {
@@ -478,7 +501,12 @@ impl Playback {
             if !self.output_ready(id) {
                 return Ok(());
             }
-            self.output = Some(Output::new(session, runtime, Arc::clone(&self.events))?);
+            self.output = Some(Output::new(
+                session,
+                runtime,
+                Arc::clone(&self.events),
+                self.kbps,
+            )?);
         }
         let output = self.output.as_ref().ok_or(ErrorCode::Failed)?;
         output.mixer.set_volume(volume_percent_to_u16(self.percent));
@@ -605,6 +633,11 @@ impl Playback {
         }
     }
 
+    /// The most kbps to ask Spotify for. The song playing now goes on as it is; the next one gets a player of its own.
+    pub fn set_quality(&mut self, kbps: u16) {
+        self.kbps = kbps;
+    }
+
     /// Kept for the next play too: Banana sends it just before `play`.
     pub fn set_volume(&mut self, percent: u8) {
         self.percent = percent.min(100);
@@ -624,6 +657,19 @@ mod tests {
         assert_eq!(volume_percent_to_u16(50), 32768);
         assert_eq!(volume_percent_to_u16(100), u16::MAX);
         assert_eq!(volume_percent_to_u16(200), u16::MAX);
+    }
+
+    #[test]
+    fn the_quality_becomes_librespot_s_and_anything_else_stays_at_160() {
+        for (kbps, expected) in [
+            (96, Bitrate::Bitrate96),
+            (160, Bitrate::Bitrate160),
+            (320, Bitrate::Bitrate320),
+            (1_411, Bitrate::Bitrate160),
+        ] {
+            let same = std::mem::discriminant(&bitrate(kbps)) == std::mem::discriminant(&expected);
+            assert!(same, "{kbps}");
+        }
     }
 
     fn uri() -> SpotifyUri {

@@ -370,3 +370,32 @@ fn the_program_needs_no_visual_c_runtime() {
     assert!(!needs(b"vcruntime140"));
     assert!(!needs(b"msvcp140"));
 }
+
+/// A Banana that names `quality` is told that the add-on takes it, and sends it without an answer. An older one gets the
+/// `hello` it knows.
+#[test]
+fn the_quality_is_taken_without_an_answer() {
+    let dir = std::env::temp_dir().join(format!("banana-spotify-quality-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut child = start_for(&dir, "quality");
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    send(
+        &mut stdin,
+        r#"{"type":"hello","protocol":1,"banana":"0.1.0"}"#,
+    );
+    assert_eq!(
+        recv(&mut stdout),
+        HELLO_REPLY.replace("\"}", "\",\"quality\":true}")
+    );
+    send(&mut stdin, r#"{"type":"quality","kbps":320}"#);
+    send(&mut stdin, r#"{"type":"account","id":4,"action":"status"}"#);
+    assert_eq!(
+        recv(&mut stdout),
+        r#"{"type":"account","id":4,"signedIn":false}"#
+    );
+    send(&mut stdin, r#"{"type":"shutdown"}"#);
+    assert!(child.wait().unwrap().success());
+    let _ = std::fs::remove_dir_all(&dir);
+}
