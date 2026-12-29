@@ -139,3 +139,14 @@ test('sign-index verifies matching key (hex and base64), rejects missing public 
     fs.rmSync(tmp, {recursive: true, force: true});
   }
 });
+
+test('the licence list covers both programs', () => {
+  const list = fs.readFileSync(path.join(ROOT, 'THIRD-PARTY-LICENSES.txt'), 'utf8').replaceAll('\r\n', '\n');
+  assert.match(list.split('\n')[0], /for Windows and macOS$/);
+  // One that only the Windows program has, and one that only the macOS program has.
+  assert.match(list, /^schannel \d/m);
+  assert.match(list, /^security-framework \d/m);
+  // The objc2 crates ship no licence text, and theirs asks for its text in every copy.
+  assert.match(list, /^objc2 \d.*\n {2}Licence: MIT\n/m);
+  assert.match(list, /^Copyright \d+ Mads Marquart$/m);
+});

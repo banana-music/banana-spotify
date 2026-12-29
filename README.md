@@ -126,11 +126,12 @@ For a local dry run, execute `powershell -File scripts/make-release.ps1` (option
 
 ## Licences
 
-[THIRD-PARTY-LICENSES.txt](THIRD-PARTY-LICENSES.txt) lists every crate built into `banana-spotify.exe`, with its licence text. Each release carries a copy. After a change to `Cargo.lock`, write it again:
+[THIRD-PARTY-LICENSES.txt](THIRD-PARTY-LICENSES.txt) lists every crate built into the program for Windows or the one for macOS, with its licence text. Each release carries a copy. After a change to `Cargo.lock`, write it again:
 
 ```
-cargo metadata --format-version 1 --locked --filter-platform x86_64-pc-windows-msvc > target/metadata.json
-node tools/third-party-licenses.mjs target/metadata.json THIRD-PARTY-LICENSES.txt
+cargo metadata --format-version 1 --locked --filter-platform x86_64-pc-windows-msvc > target/windows.json
+cargo metadata --format-version 1 --locked --filter-platform aarch64-apple-darwin > target/macos.json
+node tools/third-party-licenses.mjs target/windows.json target/macos.json THIRD-PARTY-LICENSES.txt
 ```
 
 CI and the release build fail when the file is out of date.
