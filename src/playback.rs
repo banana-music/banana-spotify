@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use librespot_core::{Session, SpotifyUri};
 use librespot_playback::{
-    audio_backend,
+    audio_backend::{self, Sink},
     config::{AudioFormat, Bitrate, PlayerConfig},
     mixer::{Mixer, MixerConfig, softmixer::SoftMixer},
     player::{Player, PlayerEvent},
@@ -65,6 +65,15 @@ fn bitrate(kbps: u16) -> Bitrate {
         96 => Bitrate::Bitrate96,
         320 => Bitrate::Bitrate320,
         _ => Bitrate::Bitrate160,
+    }
+}
+
+/// How a player for the most kbps Banana asked for is set up.
+fn player_config(kbps: u16) -> PlayerConfig {
+    PlayerConfig {
+        bitrate: bitrate(kbps),
+        position_update_interval: Some(POSITION_INTERVAL),
+        ..PlayerConfig::default()
     }
 }
 
@@ -330,13 +339,27 @@ impl Output {
         kbps: u16,
     ) -> Result<Self, ErrorCode> {
         let backend = audio_backend::find(Some("rodio".to_owned())).ok_or(ErrorCode::Failed)?;
+        Self::with_sink(
+            session,
+            runtime,
+            events,
+            kbps,
+            player_config(kbps),
+            move || backend(None, AudioFormat::default()),
+        )
+    }
+
+    /// [`Output::new`] with the sink that `sink` makes. Tests bring their own, and a `config` that finds their song.
+    fn with_sink(
+        session: Session,
+        runtime: &Handle,
+        events: Events,
+        kbps: u16,
+        config: PlayerConfig,
+        sink: impl FnOnce() -> Box<dyn Sink> + Send + 'static,
+    ) -> Result<Self, ErrorCode> {
         let mixer =
             Arc::new(SoftMixer::open(MixerConfig::default()).map_err(|_| ErrorCode::Failed)?);
-        let config = PlayerConfig {
-            bitrate: bitrate(kbps),
-            position_update_interval: Some(POSITION_INTERVAL),
-            ..PlayerConfig::default()
-        };
         let session_id = session.session_id();
         let tracker = Arc::new(Mutex::new(PlayTracker::default()));
         let on_sink = Arc::clone(&tracker);
@@ -346,7 +369,7 @@ impl Output {
             // output is tried before the player is made (`Playback::start`), so this is left for an output that went
             // away or was taken in between. Say so before the thread ends: otherwise the play would wait for Banana's
             // answer limit with nothing to show.
-            match catch_unwind(AssertUnwindSafe(|| backend(None, AudioFormat::default()))) {
+            match catch_unwind(AssertUnwindSafe(sink)) {
                 Ok(sink) => sink,
                 Err(panic) => {
                     let text = panic
@@ -428,7 +451,8 @@ struct Wanted {
     paused: bool,
 }
 
-/// The add-on's one player. It is made at the first play and made again when the session changes.
+/// The add-on's one player. It is made at the first play and made again when the session or the quality
+/// changes.
 ///
 /// Shared between the thread that reads Banana's messages, which only changes what is playing, and the thread that
 /// does the slow work. Every method here is quick.
@@ -649,6 +673,10 @@ impl Playback {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc::{SyncSender, sync_channel};
+
+    use librespot_playback::{audio_backend::SinkResult, convert::Converter, decoder::AudioPacket};
+
     use super::*;
 
     #[test]
@@ -670,6 +698,13 @@ mod tests {
             let same = std::mem::discriminant(&bitrate(kbps)) == std::mem::discriminant(&expected);
             assert!(same, "{kbps}");
         }
+    }
+
+    #[test]
+    fn a_player_is_set_up_for_the_quality_banana_asked_for() {
+        assert_eq!(player_config(96).bitrate, Bitrate::Bitrate96);
+        assert_eq!(player_config(160).bitrate, Bitrate::Bitrate160);
+        assert_eq!(player_config(320).bitrate, Bitrate::Bitrate320);
     }
 
     fn uri() -> SpotifyUri {
@@ -1049,5 +1084,164 @@ mod tests {
             said(9, PlaybackState::Failed, 0)
         );
         assert_eq!(tracker.take_retry(), None);
+    }
+
+    /// A FLAC file of `blocks` blocks of 4,096 frames. Every sample of block `n` is `64 * (n + 1)`, so a block that is
+    /// missing, played twice or played at another volume shows.
+    fn numbered_flac(blocks: u8) -> Vec<u8> {
+        let crc = |bytes: &[u8], bits: u32, polynomial: u32| {
+            let top = 1 << (bits - 1);
+            bytes.iter().fold(0_u32, |crc, &byte| {
+                (0..8).fold(crc ^ (u32::from(byte) << (bits - 8)), |crc, _| {
+                    let next = crc << 1;
+                    (if crc & top == 0 {
+                        next
+                    } else {
+                        next ^ polynomial
+                    }) & ((top << 1) - 1)
+                })
+            })
+        };
+        let mut file = b"fLaC\0\0\0\x22\x10\0\x10\0\0\0\0\0\0\0".to_vec();
+        let total = u64::from(blocks) * 4096;
+        file.extend(((44_100_u64 << 44) | (1 << 41) | (15 << 36) | total).to_be_bytes());
+        file.extend([0; 16]);
+        let mut tags = vec![0, 0, 0, 0, 3, 0, 0, 0];
+        for tag in ["ARTIST=a", "ALBUM=b", "TITLE=c"] {
+            tags.extend(u32::try_from(tag.len()).unwrap().to_le_bytes());
+            tags.extend(tag.as_bytes());
+        }
+        file.extend([0x84, 0, 0, u8::try_from(tags.len()).unwrap()]);
+        file.extend(tags);
+        for block in 0..blocks {
+            let mut frame = vec![0xFF, 0xF8, 0xC9, 0x18, block];
+            frame.push(u8::try_from(crc(&frame, 8, 0x07)).unwrap());
+            let [high, low] = (64 * (u16::from(block) + 1)).to_be_bytes();
+            frame.extend([0, high, low, 0, high, low]);
+            frame.extend(
+                u16::try_from(crc(&frame, 16, 0x8005))
+                    .unwrap()
+                    .to_be_bytes(),
+            );
+            file.extend(frame);
+        }
+        file
+    }
+
+    /// Hands every block to the test and waits until it is taken, so the player never runs ahead of the test, however slow
+    /// the computer is. A number is the block's place in the song from 1, and `None` says that the player stopped the sink.
+    struct HandedOver(SyncSender<Option<u32>>);
+
+    impl Sink for HandedOver {
+        fn stop(&mut self) -> SinkResult<()> {
+            // The test may be over.
+            let _ = self.0.send(None);
+            Ok(())
+        }
+
+        fn write(&mut self, packet: AudioPacket, _: &mut Converter) -> SinkResult<()> {
+            let place = packet.samples().unwrap()[0] * 32_768.0 / 64.0;
+            let _ = self.0.send(Some(place.round() as u32));
+            Ok(())
+        }
+    }
+
+    /// `librespot`'s own player on a file, with a stand-in for the output. True when the next song keeps that player.
+    fn next_song_keeps_the_player(change: Option<u16>) -> bool {
+        let name = format!("banana-spotify-change-{change:?}-{}", std::process::id());
+        let dir = std::env::temp_dir().join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("song.flac"), numbered_flac(120)).unwrap();
+        let song = SpotifyUri::from_uri("spotify:local:a:b:c:11").unwrap();
+
+        let said = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&said);
+        let mut playback = Playback::new(Arc::new(move |message| {
+            seen.lock().unwrap().push(message);
+        }));
+        // Only a new player asks for the system's output. It hears that there is none, so no real one is ever opened.
+        playback.check_output = || Err(OutputProblem::Missing);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _current = runtime.enter();
+        let session = Session::new(librespot_core::SessionConfig::default(), None);
+        let (blocks, heard) = sync_channel(0);
+        let config = PlayerConfig {
+            local_file_directories: vec![dir.clone()],
+            ..player_config(160)
+        };
+        playback.output = Some(
+            Output::with_sink(
+                session.clone(),
+                runtime.handle(),
+                Arc::clone(&playback.events),
+                160,
+                config,
+                move || Box::new(HandedOver(blocks)),
+            )
+            .unwrap(),
+        );
+        let next = || {
+            heard
+                .recv_timeout(Duration::from_secs(60))
+                .expect("the player went silent")
+        };
+        let start = |playback: &mut Playback, id| {
+            assert_eq!(playback.want(id, TRACK, 0), Ok(()));
+            // The file instead of a song that only Spotify has.
+            playback.wanted.as_mut().unwrap().uri = song.clone();
+            assert_eq!(
+                playback.start(session.clone(), runtime.handle(), id),
+                Ok(())
+            );
+        };
+
+        start(&mut playback, 1);
+        for place in 1..=3 {
+            assert_eq!(next(), Some(place));
+        }
+        if let Some(kbps) = change {
+            playback.set_quality(kbps);
+        }
+        // The song goes on where it was, also after a pause: no block is missing or comes twice.
+        for place in 4..=8 {
+            assert_eq!(next(), Some(place));
+        }
+        playback.pause(1);
+        let mut place = 9;
+        while let Some(block) = next() {
+            assert_eq!(block, place);
+            place += 1;
+        }
+        playback.resume(1);
+        for place in place..place + 5 {
+            assert_eq!(next(), Some(place));
+        }
+
+        start(&mut playback, 2);
+        let kept = playback.output.is_some();
+        if kept {
+            // The first song's last blocks and its stop come first.
+            while next() != Some(1) {}
+            assert!(playback.current(2).is_some());
+        }
+        let no_output = AddonMessage::Playback {
+            id: 2,
+            state: PlaybackState::Failed,
+            position_ms: 0,
+            duration_ms: None,
+            reason: Some(FailReason::NoOutput),
+        };
+        assert_eq!(said.lock().unwrap().contains(&no_output), !kept);
+        playback.stop_all();
+        let _ = std::fs::remove_dir_all(&dir);
+        kept
+    }
+
+    #[test]
+    fn a_change_of_quality_leaves_the_playing_song_alone_and_gives_the_next_one_a_new_player() {
+        assert!(next_song_keeps_the_player(None));
+        assert!(next_song_keeps_the_player(Some(160)), "the same quality");
+        assert!(!next_song_keeps_the_player(Some(320)));
+        assert!(!next_song_keeps_the_player(Some(96)));
     }
 }
