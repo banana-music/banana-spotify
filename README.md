@@ -35,7 +35,7 @@ To remove it, press Uninstall and then Confirm uninstall on the same card. That 
 
 - For some accounts Spotify refuses the keys that songs need, so search and pages work but nothing plays. This is [librespot issue #1649](https://github.com/librespot-org/librespot/issues/1649), on Spotify's side. This add-on can't fix it.
 - The search query, the metadata service, the liked songs list, the playlist service and the profiles are undocumented, so Spotify can break them without notice.
-- The add-on plays on Windows' default sound output. When another program holds that output for itself, as some sound mixers do, or there is none, nothing plays, and Banana says why. Pick another output in Windows, then press Retry.
+- The add-on plays on the system's default sound output. When another program holds that output for itself, as some sound mixers do, or there is none, nothing plays, and Banana says why. Pick another output in the settings of Windows or macOS, then press Retry.
 
 ## What has been tested
 
@@ -71,7 +71,7 @@ After a 429 the add-on sends nothing more to that service until the time Spotify
 
 Results map to Banana's `Track` contract: tracks without a valid 22-character base62 id, title, or artist are dropped, control characters are stripped, artwork is restricted to `https://i.scdn.co/image/<40 hex digits>`, the one form Banana downloads, duplicates are removed by id, and answers are capped at 50 tracks.
 
-`src/playback.rs` drives a `librespot` player with the `rodio` sink and `SoftMixer`. `playback` messages report `playing`, `paused`, `ended` or `failed` with `positionMs` once a second, and carry the id of the play they belong to. Before it makes a player, `src/output.rs` tries Windows' default output with a stream that is never started. When the output is busy (Windows says another program holds it; asked again for about a second first) or missing, the play fails with `reason` `outputBusy` or `noOutput`, for a Banana that names `playbackReason` and `outputReason`, and no player is kept, so the next play asks Windows again. Any other problem is left to the player, which tries more formats.
+`src/playback.rs` drives a `librespot` player with the `rodio` sink and `SoftMixer`. `playback` messages report `playing`, `paused`, `ended` or `failed` with `positionMs` once a second, and carry the id of the play they belong to. Before it makes a player, `src/output.rs` tries Windows' default output with a stream that is never started, and on a Mac asks macOS who holds the output. When the output is busy (another program holds it; asked again for about a second first) or missing, the play fails with `reason` `outputBusy` or `noOutput`, for a Banana that names `playbackReason` and `outputReason`, and no player is kept, so the next play asks again. Any other problem is left to the player, which tries more formats. On a Mac `RestingSink` opens the output for a song and closes it after a while with nothing to play.
 
 ## Connections
 

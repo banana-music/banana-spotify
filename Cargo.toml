@@ -43,6 +43,8 @@ reqwest = { version = "0.12", default-features = false, features = ["native-tls"
 # scanner or a work network has added to the Mac, and there it cannot connect.
 librespot-core = { git = "https://github.com/librespot-org/librespot", rev = "15e02e86c72d96dd39d548e3749f00abe39ffdde", default-features = false, features = ["rustls-tls-webpki-roots"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots"] }
+# Who holds the sound output for itself, which cpal does not say. The version cpal already uses.
+coreaudio-rs = { version = "0.13", default-features = false, features = ["core_audio", "audio_toolbox"] }
 
 # cpal 0.16.0 ends the add-on inside Banana's sandbox as soon as sound starts. vendor/cpal is that release with one
 # line changed; see vendor/README.md. rodio 0.21 and librespot take 0.16 only, so a newer cpal cannot be used yet.
