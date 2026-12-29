@@ -3256,4 +3256,18 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    /// The file is not encrypted, so its permissions are what keeps other users of a Mac away from it.
+    #[cfg(unix)]
+    #[test]
+    fn only_the_user_can_open_the_kept_sign_in() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("banana-spotify-mode-{}", std::process::id()));
+        let paths = AddonPaths::new(dir.clone()).unwrap();
+        let made_up = Credentials::with_password("listener", "made-up");
+        paths.librespot_cache().unwrap().save_credentials(&made_up);
+        let file = fs::metadata(paths.credentials_file()).unwrap();
+        assert_eq!(file.permissions().mode() & 0o777, 0o600);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
