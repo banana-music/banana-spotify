@@ -88,7 +88,7 @@ Windows does the TLS and judges the certificates (`native-tls`), so the add-on w
 
 On a Mac the add-on does the TLS itself (`rustls`) and knows the certificates of Mozilla's list, which are built in. What macOS has for this needs the service that keeps the user's passwords, and Banana's sandbox keeps an add-on away from it. A certificate that a virus scanner or a work network has added to the Mac is unknown to the add-on, so it cannot connect there.
 
-Banana passes the proxy it goes through as `HTTPS_PROXY`. The web requests use it, and so does `librespot`, for a plain `http://` proxy without a password. Spotify's own connection for the account and playback isn't HTTPS, so some proxies refuse it. Then the add-on connects once more without the proxy.
+Banana passes the proxy it goes through as `HTTPS_PROXY`. The web requests use it. On Windows `librespot` uses it too, for a plain `http://` proxy without a password. Spotify's own connection for the account and playback isn't HTTPS, so some proxies refuse it. Then the add-on connects once more without the proxy. On a Mac `librespot` never uses the proxy, because its proxy code checks certificates with an old TLS library that has known flaws, so the add-on can't connect on a network that only lets traffic out through a proxy.
 
 ## Spike findings (2026-12-21)
 
