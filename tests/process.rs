@@ -358,6 +358,7 @@ fn a_stored_sign_in_shows_the_username_unless_profiles_are_read() {
 
 /// A clean Windows has no Visual C++ runtime, and a program that needs it does not start there. `RUSTFLAGS` in the
 /// environment replaces `.cargo/config.toml`, so the finished program is what counts.
+#[cfg(windows)]
 #[test]
 fn the_program_needs_no_visual_c_runtime() {
     let program = std::fs::read(env!("CARGO_BIN_EXE_banana-spotify")).unwrap();
@@ -369,4 +370,28 @@ fn the_program_needs_no_visual_c_runtime() {
     assert!(needs(b"kernel32.dll"), "the names can be found");
     assert!(!needs(b"vcruntime140"));
     assert!(!needs(b"msvcp140"));
+}
+
+/// The TLS of macOS asks the service that keeps the user's passwords, which Banana's sandbox does not let the add-on reach. With
+/// it no HTTPS request works there, and outside of the sandbox nothing shows that.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_program_does_not_use_the_tls_of_macos() {
+    let listed = Command::new("/usr/bin/nm")
+        .arg("-u")
+        .arg(env!("CARGO_BIN_EXE_banana-spotify"))
+        .output()
+        .expect("nm, from Apple's command line tools");
+    let listed = String::from_utf8(listed.stdout).unwrap();
+    let needs = |name: &str| listed.lines().any(|line| line.trim() == name);
+    assert!(needs("_connect"), "the names can be found");
+    // The second part judges certificates with the ones that macOS trusts, which asks that service too.
+    for part in ["_SSL", "_SecTrust"] {
+        let names: Vec<&str> = listed
+            .lines()
+            .map(str::trim)
+            .filter(|name| name.starts_with(part))
+            .collect();
+        assert!(names.is_empty(), "{names:?}");
+    }
 }

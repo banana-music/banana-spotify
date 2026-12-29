@@ -77,6 +77,8 @@ Results map to Banana's `Track` contract: tracks without a valid 22-character ba
 
 Windows does the TLS and judges the certificates (`native-tls`), so the add-on works behind a virus scanner or a work network that reads HTTPS, as long as Windows trusts its certificate.
 
+On a Mac the add-on does the TLS itself (`rustls`) and knows the certificates of Mozilla's list, which are built in. What macOS has for this needs the service that keeps the user's passwords, and Banana's sandbox keeps an add-on away from it. A certificate that a virus scanner or a work network has added to the Mac is unknown to the add-on, so it cannot connect there.
+
 Banana passes the proxy it goes through as `HTTPS_PROXY`. The web requests use it, and so does `librespot`, for a plain `http://` proxy without a password. Spotify's own connection for the account and playback isn't HTTPS, so some proxies refuse it. Then the add-on connects once more without the proxy.
 
 ## Spike findings (2026-12-21)
