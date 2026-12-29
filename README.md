@@ -25,11 +25,19 @@ An optional add-on for [Banana](https://github.com/banana-music/banana) that con
 
 ## Install
 
+These steps are for Banana on Windows x64. Banana doesn't offer this add-on on a Mac yet.
+
 1. In Banana, open Settings (the Accounts tab), then the Add-ons group.
 2. Find Spotify (unofficial) and press Install.
 3. Turn it on. Newly installed add-ons start off.
 
 To remove it, press Uninstall and then Confirm uninstall on the same card. That also deletes its data folder, including your sign-in.
+
+## On a Mac
+
+The add-on can also be [built](#build-and-test) for Macs with Apple silicon, from macOS 15 on. It is the same add-on, with the same risk: it needs Spotify Premium, and your account could be limited or banned.
+
+The sound output opens when a song starts and closes after five seconds with nothing to play, so a paused song doesn't keep the Mac awake.
 
 ## Known problems
 
@@ -41,6 +49,7 @@ To remove it, press Uninstall and then Confirm uninstall on the same card. That 
 
 - One Premium account, on two PCs: sign-in, search, and artist and album pages.
 - Playback on one of those PCs.
+- On a Mac only offline: the tests, and sound with nothing but silence. No sign-in and no song yet.
 - A Free account only offline. librespot ends the whole process for one. The add-on stops it from doing that, removes the sign-in and reports that it did not work.
 
 ## For developers
@@ -89,13 +98,19 @@ Banana passes the proxy it goes through as `HTTPS_PROXY`. The web requests use i
 
 ## Build and test
 
-Building requires Rust with the MSVC toolchain on Windows x64 (`rust-toolchain.toml` pins 1.97.1). All tests run offline.
+Building requires Rust (`rust-toolchain.toml` pins 1.97.1), with the MSVC toolchain on Windows x64 or Apple's command line tools on a Mac with Apple silicon. The release tools need Node.js 22. All tests run offline.
 
 ```
 cargo fmt --all --check
 cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
 node --test tools/release-tools.test.mjs
+```
+
+On a Mac, this builds the program for macOS as a release does. The script checks that it starts and needs nothing that macOS doesn't have:
+
+```
+bash scripts/build-macos.sh
 ```
 
 ## Releases

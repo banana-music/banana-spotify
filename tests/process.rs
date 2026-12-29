@@ -372,6 +372,32 @@ fn the_program_needs_no_visual_c_runtime() {
     assert!(!needs(b"msvcp140"));
 }
 
+/// The same for a Mac: a library from anywhere but macOS, such as Homebrew, is missing on most of them.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_program_needs_only_the_libraries_of_macos() {
+    let listed = Command::new("/usr/bin/otool")
+        .arg("-L")
+        .arg(env!("CARGO_BIN_EXE_banana-spotify"))
+        .output()
+        .expect("otool, from Apple's command line tools");
+    let listed = String::from_utf8(listed.stdout).unwrap();
+    // The first line names the program itself.
+    let libraries: Vec<&str> = listed.lines().skip(1).map(str::trim).collect();
+    assert!(
+        libraries
+            .iter()
+            .any(|library| library.starts_with("/usr/lib/libSystem.")),
+        "the names can be found"
+    );
+    for library in libraries {
+        assert!(
+            library.starts_with("/usr/lib/") || library.starts_with("/System/Library/"),
+            "{library}"
+        );
+    }
+}
+
 /// The TLS of macOS asks the service that keeps the user's passwords, which Banana's sandbox does not let the add-on reach. With
 /// it no HTTPS request works there, and outside of the sandbox nothing shows that.
 #[cfg(target_os = "macos")]
