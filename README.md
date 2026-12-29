@@ -115,14 +115,24 @@ bash scripts/build-macos.sh
 
 ## Releases
 
-Pushing a tag matching `v<version>` (for example `v0.1.0`) runs `.github/workflows/release.yml` as two jobs on `windows-latest`, with every GitHub Action pinned to a full commit SHA and the compiler pinned in `rust-toolchain.toml`.
+Pushing a tag matching `v<version>` (for example `v0.1.0`) runs `.github/workflows/release.yml` as three jobs, with every GitHub Action pinned to a full commit SHA and the compiler pinned in `rust-toolchain.toml`.
 
-1. The `build` job runs with read-only permissions and no secrets. It executes `cargo test --locked`, builds `banana-spotify.exe` in release mode, and uploads only the executable artifact.
-2. The `release` job runs in the protected `release-sign` GitHub Environment. It downloads the executable, stages `bin/banana-spotify.exe` and `addon.json`, writes `banana-addon.json` (failing on tag/version mismatch or if sizes exceed 64 MiB per file or 128 MiB total), signs the exact index bytes with Ed25519 into `banana-addon.json.sig`, verifies the signature against `BANANA_ADDON_PUBLIC_KEY`, and uploads those four files plus `THIRD-PARTY-LICENSES.txt` as a draft GitHub release to be published by hand. Banana reads only the files the index names.
+1. The `build` job runs on `windows-latest` with read-only permissions and no secrets. It executes `cargo test --locked`, builds `banana-spotify.exe` in release mode, and uploads only the executable artifact.
+2. The `build-macos` job does the same on `macos-15`. `scripts/build-macos.sh` builds and checks `banana-spotify-macos`.
+3. The `release` job runs on `windows-latest` in the protected `release-sign` GitHub Environment, and only when both builds passed. It downloads the programs, stages them with `addon.json`, writes a file list for each system (failing on tag/version mismatch or if sizes exceed 64 MiB per file or 128 MiB total), signs the exact bytes of each list with Ed25519 into its `.sig`, verifies the signatures against `BANANA_ADDON_PUBLIC_KEY`, and uploads those eight files plus `THIRD-PARTY-LICENSES.txt` as a draft GitHub release to be published by hand. Banana reads only the files its list names.
+
+| | Windows | macOS |
+|---|---|---|
+| File list | `banana-addon.json` | `banana-addon-macos.json` |
+| Signature | `banana-addon.json.sig` | `banana-addon-macos.json.sig` |
+| Manifest, installed as `addon.json` | `addon.json` | `addon-macos.json` |
+| Program | `banana-spotify.exe`, installed as `bin/banana-spotify.exe` | `banana-spotify-macos`, installed as `bin/banana-spotify` |
+
+`addon-macos.json` is made from `addon.json` during the release. Only the path of the program differs, so `addon.json` is the one manifest to edit.
 
 The `release-sign` secret `BANANA_ADDON_SIGNING_KEY` holds the 32-byte Ed25519 private seed encoded as 64 hex characters or base64. The `release-sign` variable `BANANA_ADDON_PUBLIC_KEY` holds the matching 32-byte Ed25519 public key in the same format so a mismatched secret fails the job before uploading.
 
-For a local dry run, execute `powershell -File scripts/make-release.ps1` (optionally with `BANANA_ADDON_SIGNING_KEY` and `BANANA_ADDON_PUBLIC_KEY` set to a throwaway test pair). Local dry runs do not pass `--require-public-key`, though `sign-index.mjs` still verifies against `BANANA_ADDON_PUBLIC_KEY` when set. Output lands in `dist/` (gitignored) and nothing is uploaded.
+For a local dry run of the Windows files, execute `powershell -File scripts/make-release.ps1` (optionally with `BANANA_ADDON_SIGNING_KEY` and `BANANA_ADDON_PUBLIC_KEY` set to a throwaway test pair). Local dry runs do not pass `--require-public-key`, though `sign-index.mjs` still verifies against `BANANA_ADDON_PUBLIC_KEY` when set. Output lands in `dist/` (gitignored) and nothing is uploaded.
 
 ## Licences
 
