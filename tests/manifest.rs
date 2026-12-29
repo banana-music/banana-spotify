@@ -117,6 +117,8 @@ fn readme_leads_with_disclaimer_and_contains_no_dashes_or_connect_crates() {
         "cargo test",
         "node --test tools/release-tools.test.mjs",
         "windows-latest",
+        "macos-15",
+        "bash scripts/build-macos.sh",
         "persist-credentials: false",
     ] {
         assert!(ci.contains(needle), "CI runs {needle}");
@@ -143,9 +145,60 @@ fn readme_leads_with_disclaimer_and_contains_no_dashes_or_connect_crates() {
             "release workflow includes {needle}"
         );
     }
+    let (builds, signing) = release.split_once("\n  release:").expect("a release job");
+    assert!(
+        !builds.contains("secrets."),
+        "the jobs that build get no secret"
+    );
+    assert!(
+        signing.contains("needs: [build, build-macos]"),
+        "neither system is released without the other"
+    );
+    for list in ["banana-addon.json", "banana-addon-macos.json"] {
+        let sign = format!(
+            "run: node tools/sign-index.mjs dist/{list} dist/{list}.sig --require-public-key"
+        );
+        assert!(
+            signing.lines().any(|line| line.trim() == sign),
+            "{list} is signed and checked"
+        );
+    }
+    let upload = release
+        .lines()
+        .find(|line| line.trim_start().starts_with("gh release create "))
+        .expect("the step that makes the draft");
+    for asset in [
+        "dist/bin/banana-spotify.exe",
+        "dist/addon.json",
+        "dist/banana-addon.json",
+        "dist/banana-addon.json.sig",
+        "dist/bin/banana-spotify-macos",
+        "dist/addon-macos.json",
+        "dist/banana-addon-macos.json",
+        "dist/banana-addon-macos.json.sig",
+        "THIRD-PARTY-LICENSES.txt",
+    ] {
+        assert!(
+            upload.split(' ').any(|word| word == asset),
+            "the release has {asset}"
+        );
+    }
+    for (name, workflow) in [("ci.yml", ci), ("release.yml", release)] {
+        for step in [
+            "--filter-platform x86_64-pc-windows-msvc > target/windows.json",
+            "--filter-platform aarch64-apple-darwin > target/macos.json",
+            "licenses.mjs target/windows.json target/macos.json THIRD-PARTY-LICENSES.txt --check",
+        ] {
+            assert!(
+                workflow.contains(step),
+                "{name} checks the licences of both programs: {step}"
+            );
+        }
+    }
     for file in [
         "rust-toolchain.toml",
         "scripts/make-release.ps1",
+        "scripts/build-macos.sh",
         "tools/make-index.mjs",
         "tools/sign-index.mjs",
         "tools/release-tools.test.mjs",
