@@ -437,8 +437,8 @@ impl Output {
         runtime: &Handle,
         events: Events,
         kbps: u16,
+        backend: SinkBuilder,
     ) -> Result<Self, ErrorCode> {
-        let backend = audio_backend::find(Some("rodio".to_owned())).ok_or(ErrorCode::Failed)?;
         Self::with_sink(
             session,
             runtime,
@@ -579,6 +579,8 @@ pub struct Playback {
     wanted: Option<Wanted>,
     /// Tries the sound output before a player is made: [`output::check_default`], or a stand-in in tests.
     check_output: fn() -> Result<(), OutputProblem>,
+    /// What a new player plays into: the `rodio` sink, or a stand-in in tests.
+    backend: Option<SinkBuilder>,
 }
 
 impl Playback {
@@ -590,6 +592,7 @@ impl Playback {
             output: None,
             wanted: None,
             check_output: output::check_default,
+            backend: audio_backend::find(Some("rodio".to_owned())),
         }
     }
 
@@ -644,6 +647,7 @@ impl Playback {
                 runtime,
                 Arc::clone(&self.events),
                 self.kbps,
+                self.backend.ok_or(ErrorCode::Failed)?,
             )?);
         }
         let output = self.output.as_ref().ok_or(ErrorCode::Failed)?;
@@ -1836,5 +1840,64 @@ mod tests {
         assert!(next_song_keeps_the_player(Some(160)), "the same quality");
         assert!(!next_song_keeps_the_player(Some(320)));
         assert!(!next_song_keeps_the_player(Some(96)));
+    }
+
+    /// The player that a change of quality makes is made like the first one: on a Mac its output opens only for a song.
+    #[test]
+    fn a_player_for_a_new_quality_opens_its_output_like_any_other() {
+        use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+        static OPENED: AtomicU32 = AtomicU32::new(0);
+        struct Silent;
+        impl Sink for Silent {
+            fn write(&mut self, _: AudioPacket, _: &mut Converter) -> SinkResult<()> {
+                Ok(())
+            }
+        }
+        fn raw(_: Option<String>, _: AudioFormat) -> Box<dyn Sink> {
+            OPENED.fetch_add(1, SeqCst);
+            Box::new(Silent)
+        }
+
+        let said = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&said);
+        let mut playback = Playback::new(Arc::new(move |message| {
+            seen.lock().unwrap().push(message);
+        }));
+        playback.check_output = || Ok(());
+        playback.backend = Some(raw);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _current = runtime.enter();
+        let session = Session::new(librespot_core::SessionConfig::default(), None);
+        playback.output = Some(
+            Output::with_sink(
+                session.clone(),
+                runtime.handle(),
+                Arc::clone(&playback.events),
+                160,
+                Vec::new(),
+                |_, _| Box::new(Silent),
+            )
+            .unwrap(),
+        );
+        playback.set_quality(320);
+        assert_eq!(playback.want(1, TRACK, 0), Ok(()));
+        // A file that is not there, so the new player answers without Spotify and without playing.
+        playback.wanted.as_mut().unwrap().uri =
+            SpotifyUri::from_uri("spotify:local:a:b:c:11").unwrap();
+        assert_eq!(playback.start(session, runtime.handle(), 1), Ok(()));
+        assert_eq!(playback.output.as_ref().unwrap().kbps, 320);
+        // By then the player has long made its output.
+        until("said that the file is missing", || {
+            said.lock().unwrap().contains(&AddonMessage::Playback {
+                id: 1,
+                state: PlaybackState::Failed,
+                position_ms: 0,
+                duration_ms: None,
+                reason: None,
+            })
+        });
+        let at_once = u32::from(!cfg!(target_os = "macos"));
+        assert_eq!(OPENED.load(SeqCst), at_once);
+        playback.stop_all();
     }
 }
