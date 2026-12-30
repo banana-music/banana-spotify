@@ -4,19 +4,24 @@
 //! `librespot` player does comes back as `playback` messages with that id (`docs/addons.md` in the host repository).
 
 use std::collections::VecDeque;
+#[cfg(not(target_os = "macos"))]
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use librespot_core::{Session, SpotifyUri};
 use librespot_playback::{
-    audio_backend::{self, Sink},
+    audio_backend::{self, Sink, SinkBuilder},
     config::{AudioFormat, Bitrate, PlayerConfig},
     mixer::{Mixer, MixerConfig, softmixer::SoftMixer},
     player::{Player, PlayerEvent},
 };
 use tokio::runtime::Handle;
+
+#[cfg(any(target_os = "macos", test))]
+use librespot_playback::player::PlayerEventChannel;
 
 use crate::free_account;
 use crate::output::{self, OutputProblem};
@@ -93,7 +98,7 @@ pub struct PlayTracker {
     playing: bool,
     /// Where the newest numbered load was last heard of.
     position_ms: u32,
-    /// The player's thread ended because it could not open the audio output.
+    /// The player could not open the audio output. Off a Mac its thread ended with that.
     broken: bool,
     /// How to load the current play again, when it is known.
     load: Option<Load>,
@@ -101,12 +106,15 @@ pub struct PlayTracker {
     started: bool,
     /// The current play is to be loaded again ([`PlayTracker::take_retry`]).
     retry: Option<u32>,
+    /// How many loads the player was given.
+    given: u64,
 }
 
 impl PlayTracker {
     pub fn loaded(&mut self, id: u32) {
         self.current = Some(id);
         self.loads.push_back(id);
+        self.given += 1;
         self.load = None;
         self.started = false;
         self.retry = None;
@@ -147,6 +155,7 @@ impl PlayTracker {
         let load = self.load.as_ref()?;
         let what = (load.uri.clone(), load.position_ms, load.paused);
         self.loads.push_back(id);
+        self.given += 1;
         Some(what)
     }
 
@@ -193,6 +202,15 @@ impl PlayTracker {
             duration_ms: None,
             reason,
         })
+    }
+
+    /// The output did not open for the player's `load`th load, counted from 1. Only the newest load is answered. A play
+    /// that was stopped or replaced says nothing, and the one after it tries the output itself, on the same player.
+    fn load_failed(&mut self, load: u64, reason: Option<FailReason>) -> Option<AddonMessage> {
+        if load != self.given || self.current.is_none() {
+            return None;
+        }
+        self.sink_failed(reason)
     }
 
     /// The `playback` message for one player event, if it says something about the current play.
@@ -331,6 +349,88 @@ struct Output {
     tracker: Arc<Mutex<PlayTracker>>,
 }
 
+/// Hears that the output can't be opened for a play, and why. A resting output also says for which of the player's loads;
+/// the Windows sink, which ends the player with it, does not.
+type SinkFailed = Box<dyn Fn(Option<u64>, OutputProblem) + Send>;
+
+/// Says how many loads the player has taken up, the one at its output now included.
+type LoadCount = Box<dyn Fn() -> u64 + Send>;
+
+/// Counts the loads a player takes up, from its own events. It is asked on the player's thread, where the event of a
+/// load is already waiting when the output is started for it.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Default)]
+struct Loads {
+    events: Option<PlayerEventChannel>,
+    /// The number `librespot` gave the newest one.
+    number: Option<u64>,
+    count: u64,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl Loads {
+    fn count(&mut self) -> u64 {
+        while let Some(event) = self
+            .events
+            .as_mut()
+            .and_then(|events| events.try_recv().ok())
+        {
+            if let PlayerEvent::PlayRequestIdChanged { play_request_id } = event
+                // The player announces the same number again when it reloads a track to seek in it.
+                && self.number != Some(play_request_id)
+            {
+                self.number = Some(play_request_id);
+                self.count += 1;
+            }
+        }
+        self.count
+    }
+}
+
+/// The output of a player. It opens when a song starts, and says itself when it can't.
+#[cfg(target_os = "macos")]
+fn make_sink(backend: SinkBuilder, failed: SinkFailed, loads: LoadCount) -> Box<dyn Sink> {
+    resting_sink(backend, output::check_default, failed, loads)
+}
+
+/// [`make_sink`] with the question about the output, which tests stand in for.
+#[cfg(target_os = "macos")]
+fn resting_sink(
+    backend: SinkBuilder,
+    check: fn() -> Result<(), OutputProblem>,
+    failed: SinkFailed,
+    loads: LoadCount,
+) -> Box<dyn Sink> {
+    let open = move || output::open_default(check, || backend(None, AudioFormat::default()));
+    Box::new(output::RestingSink::new(
+        open,
+        output::REST,
+        loads,
+        move |load, problem| failed(Some(load), problem),
+    ))
+}
+
+/// The output of a player, open from the start.
+///
+/// The `rodio` sink panics when there is no usable output device, and the player's thread ends with it. The output is
+/// tried before the player is made (`Playback::start`), so this is left for an output that went away or was taken in
+/// between. Say so before the thread ends: otherwise the play would wait for Banana's answer limit with nothing to show.
+#[cfg(not(target_os = "macos"))]
+fn make_sink(backend: SinkBuilder, failed: SinkFailed, _: LoadCount) -> Box<dyn Sink> {
+    match catch_unwind(AssertUnwindSafe(|| backend(None, AudioFormat::default()))) {
+        Ok(sink) => sink,
+        Err(panic) => {
+            let text = panic
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| panic.downcast_ref::<&str>().copied())
+                .unwrap_or_default();
+            failed(None, OutputProblem::from_text(text));
+            resume_unwind(panic)
+        }
+    }
+}
+
 impl Output {
     fn new(
         session: Session,
@@ -344,48 +444,62 @@ impl Output {
             runtime,
             events,
             kbps,
-            player_config(kbps),
-            move || backend(None, AudioFormat::default()),
+            Vec::new(),
+            move |failed, loads| make_sink(backend, failed, loads),
         )
     }
 
-    /// [`Output::new`] with the sink that `sink` makes. Tests bring their own, and a `config` that finds their song.
+    /// A player that plays into what `sink` makes on the player's own thread. It also plays the files in
+    /// `local_files`, which only tests have.
     fn with_sink(
         session: Session,
         runtime: &Handle,
         events: Events,
         kbps: u16,
-        config: PlayerConfig,
-        sink: impl FnOnce() -> Box<dyn Sink> + Send + 'static,
+        local_files: Vec<PathBuf>,
+        sink: impl FnOnce(SinkFailed, LoadCount) -> Box<dyn Sink> + Send + 'static,
     ) -> Result<Self, ErrorCode> {
         let mixer =
             Arc::new(SoftMixer::open(MixerConfig::default()).map_err(|_| ErrorCode::Failed)?);
+        let config = PlayerConfig {
+            local_file_directories: local_files,
+            ..player_config(kbps)
+        };
         let session_id = session.session_id();
         let tracker = Arc::new(Mutex::new(PlayTracker::default()));
         let on_sink = Arc::clone(&tracker);
         let on_sink_events = Arc::clone(&events);
-        let player = Player::new(config, session, mixer.get_soft_volume(), move || {
-            // The `rodio` sink panics when there is no usable output device, and the player's thread ends with it. The
-            // output is tried before the player is made (`Playback::start`), so this is left for an output that went
-            // away or was taken in between. Say so before the thread ends: otherwise the play would wait for Banana's
-            // answer limit with nothing to show.
-            match catch_unwind(AssertUnwindSafe(sink)) {
-                Ok(sink) => sink,
-                Err(panic) => {
-                    let text = panic
-                        .downcast_ref::<String>()
-                        .map(String::as_str)
-                        .or_else(|| panic.downcast_ref::<&str>().copied())
-                        .unwrap_or_default();
-                    let reason = OutputProblem::from_text(text).reason();
-                    let message = lock(&on_sink).sink_failed(reason);
-                    if let Some(message) = message {
-                        on_sink_events(message);
-                    }
-                    resume_unwind(panic)
+        let failed: SinkFailed = Box::new(move |load, problem| {
+            let message = {
+                let mut tracker = lock(&on_sink);
+                match load {
+                    Some(load) => tracker.load_failed(load, problem.reason()),
+                    None => tracker.sink_failed(problem.reason()),
                 }
+            };
+            if let Some(message) = message {
+                on_sink_events(message);
             }
         });
+        #[cfg(any(target_os = "macos", test))]
+        let loads = Arc::new(Mutex::new(Loads::default()));
+        #[cfg(any(target_os = "macos", test))]
+        let count: LoadCount = {
+            let loads = Arc::clone(&loads);
+            Box::new(move || loads.lock().unwrap_or_else(PoisonError::into_inner).count())
+        };
+        // The Windows sink counts nothing, so no events are kept for it.
+        #[cfg(not(any(target_os = "macos", test)))]
+        let count: LoadCount = Box::new(|| 0);
+        let player = Player::new(config, session, mixer.get_soft_volume(), move || {
+            sink(failed, count)
+        });
+        #[cfg(any(target_os = "macos", test))]
+        {
+            // Before any load, so that no load goes uncounted.
+            loads.lock().unwrap_or_else(PoisonError::into_inner).events =
+                Some(player.get_player_event_channel());
+        }
         let mut incoming = player.get_player_event_channel();
         let seen = Arc::clone(&tracker);
         // Weak, so that this task does not keep the player and with it its own event channel alive.
@@ -547,7 +661,7 @@ impl Playback {
             tracker.is_broken()
         };
         if broken {
-            // The player's thread ended before this play was noted, so nothing else will answer for it.
+            // The output failed before this play was noted, so nothing else will answer for it.
             return Err(ErrorCode::Failed);
         }
         output
@@ -556,8 +670,8 @@ impl Playback {
         Ok(())
     }
 
-    /// Whether Windows' sound output takes a stream now, for a new player. When it is busy or missing, play `id` fails with
-    /// the reason and no player is kept, so the next play or Retry asks Windows again and finds the output the listener
+    /// Whether the system's sound output takes a stream now, for a new player. When it is busy or missing, play `id` fails
+    /// with the reason and no player is kept, so the next play or Retry asks again and finds the output the listener
     /// picked since. Any other problem leaves it to the player, which tries more formats than this check (and its caught
     /// panic still fails the play).
     ///
@@ -1128,6 +1242,489 @@ mod tests {
         file
     }
 
+    #[derive(Default)]
+    struct Heard {
+        open: u32,
+        opened: u32,
+        /// How many began to close.
+        closing: u32,
+        /// The first sample of every block.
+        blocks: Vec<f64>,
+    }
+
+    struct FakeOutput(Arc<Mutex<Heard>>);
+
+    impl Sink for FakeOutput {
+        fn write(
+            &mut self,
+            packet: librespot_playback::decoder::AudioPacket,
+            _: &mut librespot_playback::convert::Converter,
+        ) -> librespot_playback::audio_backend::SinkResult<()> {
+            let first = packet.samples().unwrap()[0];
+            self.0.lock().unwrap().blocks.push(first);
+            thread::sleep(Duration::from_millis(5));
+            Ok(())
+        }
+    }
+
+    impl Drop for FakeOutput {
+        fn drop(&mut self) {
+            self.0.lock().unwrap().closing += 1;
+            // The player asks for the next song in the meantime.
+            thread::sleep(Duration::from_millis(60));
+            self.0.lock().unwrap().open -= 1;
+        }
+    }
+
+    fn until(what: &str, mut done: impl FnMut() -> bool) {
+        let limit = Instant::now() + Duration::from_secs(15);
+        while !done() {
+            assert!(Instant::now() < limit, "never {what}");
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// `librespot`'s own player and this add-on's controls, with a file instead of Spotify and a stand-in for the output.
+    #[test]
+    fn a_song_goes_on_where_it_was_after_its_output_rested_and_the_next_one_is_not_lost() {
+        let dir = std::env::temp_dir().join(format!("banana-spotify-rest-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("song.flac"), numbered_flac(120)).unwrap();
+        let song = SpotifyUri::from_uri("spotify:local:a:b:c:11").unwrap();
+
+        let said = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&said);
+        let events: Events = Arc::new(move |message| {
+            if let AddonMessage::Playback {
+                id,
+                state,
+                position_ms,
+                ..
+            } = message
+            {
+                seen.lock().unwrap().push((id, state, position_ms));
+            }
+        });
+        let states = |id| {
+            let said = said.lock().unwrap();
+            let own = said.iter().filter(|one| one.0 == id);
+            own.map(|one| (one.1, one.2)).collect::<Vec<_>>()
+        };
+        let heard = Arc::new(Mutex::new(Heard::default()));
+        let blocks = || heard.lock().unwrap().blocks.len();
+        let closed = || heard.lock().unwrap().open == 0;
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _current = runtime.enter();
+        let session = Session::new(librespot_core::SessionConfig::default(), None);
+        let outputs = Arc::clone(&heard);
+        let output = Output::with_sink(
+            session,
+            runtime.handle(),
+            Arc::clone(&events),
+            160,
+            vec![dir.clone()],
+            move |failed, loads| {
+                let open = move || {
+                    let mut heard = outputs.lock().unwrap();
+                    heard.open += 1;
+                    heard.opened += 1;
+                    Ok(Box::new(FakeOutput(Arc::clone(&outputs))) as Box<dyn Sink>)
+                };
+                Box::new(output::RestingSink::new(
+                    open,
+                    Duration::from_millis(40),
+                    loads,
+                    move |load, problem| failed(Some(load), problem),
+                ))
+            },
+        )
+        .unwrap();
+        let mut playback = Playback::new(events);
+        playback.output = Some(output);
+        playback.set_volume(50);
+        let load = |playback: &Playback, id| {
+            let output = playback.output.as_ref().unwrap();
+            lock(&output.tracker).loaded(id);
+            output.player.load(song.clone(), true, 0);
+        };
+
+        load(&playback, 1);
+        until("played", || blocks() >= 5);
+        playback.pause(1);
+        until("closed in a pause", closed);
+        let before = blocks();
+        let paused = *states(1).last().unwrap();
+        assert_eq!(paused.0, PlaybackState::Paused);
+        assert!(paused.1 > 0);
+        playback.resume(1);
+        until("played on", || blocks() >= before + 5);
+        assert!(states(1).contains(&(PlaybackState::Playing, paused.1)));
+        // Pauses in a row, the last of them resumed.
+        for _ in 0..5 {
+            playback.pause(1);
+            playback.resume(1);
+        }
+        let before = blocks();
+        until("played on again", || blocks() >= before + 5);
+        assert_eq!(heard.lock().unwrap().open, 1);
+        playback.stop(1);
+        until("closed after a stop", closed);
+        {
+            let heard = heard.lock().unwrap();
+            for (n, block) in (1_u32..).zip(&heard.blocks) {
+                let wanted = heard.blocks[0] * f64::from(n);
+                assert!((block - wanted).abs() < 1e-9, "block {n}: {block}");
+            }
+            assert!(
+                heard.blocks[0] < 64.0 / 32_768.0,
+                "at the listener's volume"
+            );
+        }
+
+        // The first song again, stopped, and the next one asked for while the output closes.
+        load(&playback, 2);
+        let before = blocks();
+        until("played the second", || blocks() > before);
+        let (opened, closing) = {
+            let heard = heard.lock().unwrap();
+            (heard.opened, heard.closing)
+        };
+        playback.stop(2);
+        let last = states(2);
+        until("began to close", || heard.lock().unwrap().closing > closing);
+        load(&playback, 3);
+        until("said the third plays", || {
+            states(3).contains(&(PlaybackState::Playing, 0))
+        });
+        let before = blocks();
+        until("played the third", || blocks() > before);
+        assert_eq!(heard.lock().unwrap().opened, opened + 1);
+        assert_eq!(states(2), last, "said something about a stopped song");
+        playback.stop_all();
+        until("closed with its player", closed);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What Banana was told: the play, how it goes, and why it failed.
+    type Told = Vec<(u32, PlaybackState, Option<FailReason>)>;
+
+    /// `librespot`'s own player and this add-on's controls on a file, with `opening` standing in for the output.
+    struct Rig {
+        playback: Playback,
+        said: Arc<Mutex<Told>>,
+        heard: Arc<Mutex<Heard>>,
+        /// What the player itself says, which goes on after Banana has been told that a play failed.
+        player: PlayerEventChannel,
+        song: SpotifyUri,
+        dir: PathBuf,
+        _runtime: tokio::runtime::Runtime,
+    }
+
+    impl Rig {
+        /// `opening` answers each time the output is asked to open.
+        fn new(
+            name: &str,
+            mut opening: impl FnMut() -> Result<(), OutputProblem> + Send + 'static,
+        ) -> Self {
+            let dir = format!("banana-spotify-{name}-{}", std::process::id());
+            let dir = std::env::temp_dir().join(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("song.flac"), numbered_flac(250)).unwrap();
+            let said = Arc::new(Mutex::new(Vec::new()));
+            let seen = Arc::clone(&said);
+            let events: Events = Arc::new(move |message| {
+                if let AddonMessage::Playback {
+                    id, state, reason, ..
+                } = message
+                {
+                    seen.lock().unwrap().push((id, state, reason));
+                }
+            });
+            let heard = Arc::new(Mutex::new(Heard::default()));
+            let outputs = Arc::clone(&heard);
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let current = runtime.enter();
+            let output = Output::with_sink(
+                Session::new(librespot_core::SessionConfig::default(), None),
+                runtime.handle(),
+                Arc::clone(&events),
+                160,
+                vec![dir.clone()],
+                move |failed, loads| {
+                    let open = move || {
+                        opening()?;
+                        let mut heard = outputs.lock().unwrap();
+                        heard.open += 1;
+                        heard.opened += 1;
+                        Ok(Box::new(FakeOutput(Arc::clone(&outputs))) as Box<dyn Sink>)
+                    };
+                    Box::new(output::RestingSink::new(
+                        open,
+                        Duration::from_millis(40),
+                        loads,
+                        move |load, problem| failed(Some(load), problem),
+                    ))
+                },
+            )
+            .unwrap();
+            drop(current);
+            let player = output.player.get_player_event_channel();
+            let mut playback = Playback::new(events);
+            playback.output = Some(output);
+            Self {
+                playback,
+                said,
+                heard,
+                player,
+                song: SpotifyUri::from_uri("spotify:local:a:b:c:23").unwrap(),
+                dir,
+                _runtime: runtime,
+            }
+        }
+
+        /// A new play on the same player, as [`Playback::want`] and [`Playback::start`] do it.
+        fn play(&self, id: u32) {
+            self.playback.silence();
+            let output = self.playback.output.as_ref().unwrap();
+            lock(&output.tracker).loaded(id);
+            output.player.load(self.song.clone(), true, 0);
+        }
+
+        fn blocks(&self) -> usize {
+            self.heard.lock().unwrap().blocks.len()
+        }
+
+        fn closed(&self) -> bool {
+            self.heard.lock().unwrap().open == 0
+        }
+
+        fn said(&self) -> Told {
+            self.said.lock().unwrap().clone()
+        }
+
+        /// Waits until the player has paused itself, or until something is heard that should not be.
+        fn settles(&mut self, heard_before: usize) {
+            let mut paused = false;
+            until("paused or heard", || {
+                while let Ok(event) = self.player.try_recv() {
+                    paused |= matches!(event, PlayerEvent::Paused { .. });
+                }
+                paused || self.blocks() > heard_before
+            });
+            assert_eq!(
+                self.blocks(),
+                heard_before,
+                "heard after Banana was told it failed"
+            );
+        }
+
+        /// The song of play `id` is heard, and pause, resume and stop all hold for it.
+        fn plays_and_obeys(&mut self, id: u32) {
+            let before = self.blocks();
+            until("played", || self.blocks() > before + 3);
+            assert!(self.said().contains(&(id, PlaybackState::Playing, None)));
+            self.playback.pause(id);
+            until("paused", || {
+                self.said().contains(&(id, PlaybackState::Paused, None))
+            });
+            until("closed in the pause", || self.closed());
+            let before = self.blocks();
+            self.playback.resume(id);
+            until("played on", || self.blocks() > before + 3);
+            self.playback.stop(id);
+            until("closed after the stop", || self.closed());
+        }
+    }
+
+    impl Drop for Rig {
+        fn drop(&mut self) {
+            self.playback.stop_all();
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    const BUSY: (PlaybackState, Option<FailReason>) =
+        (PlaybackState::Failed, Some(FailReason::OutputBusy));
+
+    #[test]
+    fn a_song_whose_output_did_not_open_is_never_heard_although_a_second_try_would_work() {
+        let openings = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let asked = Arc::clone(&openings);
+        let mut rig = Rig::new("once", move || {
+            match asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                0 => Err(OutputProblem::Busy),
+                _ => Ok(()),
+            }
+        });
+        rig.play(1);
+        rig.settles(0);
+        assert_eq!(openings.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(rig.said(), [(1, BUSY.0, BUSY.1)]);
+        // The next play tries the output itself.
+        rig.play(2);
+        rig.plays_and_obeys(2);
+        assert_eq!(rig.said().iter().filter(|one| one.0 == 1).count(), 1);
+    }
+
+    /// `librespot` ends the whole process when the output of a playing song fails to start, so this test would not end.
+    #[test]
+    fn an_output_that_never_opens_fails_each_song_and_the_add_on_goes_on() {
+        let mut rig = Rig::new("never", || Err(OutputProblem::Busy));
+        for id in 1..=2 {
+            rig.play(id);
+            rig.settles(0);
+        }
+        assert_eq!(rig.said(), [(1, BUSY.0, BUSY.1), (2, BUSY.0, BUSY.1)]);
+    }
+
+    #[test]
+    fn a_resume_whose_output_does_not_open_fails_and_stays_quiet() {
+        let mut openings = 0;
+        let mut rig = Rig::new("resume", move || {
+            openings += 1;
+            match openings {
+                2 => Err(OutputProblem::Busy),
+                _ => Ok(()),
+            }
+        });
+        rig.play(1);
+        until("played", || rig.blocks() > 3);
+        rig.playback.pause(1);
+        until("closed in the pause", || rig.closed());
+        while rig.player.try_recv().is_ok() {}
+        let before = rig.blocks();
+        rig.playback.resume(1);
+        rig.settles(before);
+        assert_eq!(rig.said().last(), Some(&(1, BUSY.0, BUSY.1)));
+    }
+
+    #[test]
+    fn an_opening_that_fails_for_a_replaced_song_is_not_told_of_the_next_one() {
+        let (entered, at_the_output) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let mut openings = 0;
+        let mut rig = Rig::new("replaced", move || {
+            openings += 1;
+            // The resume of the first song is the second opening: slow, and then it fails.
+            if openings != 2 {
+                return Ok(());
+            }
+            entered.send(()).unwrap();
+            released.recv_timeout(Duration::from_secs(15)).unwrap();
+            Err(OutputProblem::Busy)
+        });
+        rig.play(1);
+        until("played", || rig.blocks() > 3);
+        rig.playback.pause(1);
+        until("closed in the pause", || rig.closed());
+        rig.playback.resume(1);
+        at_the_output.recv_timeout(Duration::from_secs(15)).unwrap();
+        // Banana asks for another song while the output is still opening for the first.
+        rig.play(2);
+        release.send(()).unwrap();
+        rig.plays_and_obeys(2);
+        assert!(
+            rig.said().iter().all(|one| one.1 != PlaybackState::Failed),
+            "{:?}",
+            rig.said()
+        );
+    }
+
+    #[test]
+    fn only_the_newest_load_hears_that_its_output_did_not_open() {
+        let mut tracker = PlayTracker::default();
+        tracker.loaded_from(1, uri(), 0, false, 0);
+        // Stopped before the output answered: nothing to say, and the player is kept.
+        tracker.stopped();
+        assert_eq!(tracker.load_failed(1, None), None);
+        assert!(!tracker.is_broken());
+        // Replaced before the output answered.
+        tracker.loaded(2);
+        assert_eq!(tracker.load_failed(1, None), None);
+        assert_eq!(tracker.current(), Some(2));
+        assert!(!tracker.is_broken());
+        // A play loaded again is a load of its own.
+        tracker.loaded_from(3, uri(), 0, false, 0);
+        assert!(tracker.reload(3).is_some());
+        assert_eq!(tracker.load_failed(3, None), None);
+        assert_eq!(
+            tracker.load_failed(4, None),
+            said(3, PlaybackState::Failed, 0)
+        );
+        assert!(tracker.is_broken());
+    }
+
+    #[test]
+    fn loads_are_counted_from_the_players_events_and_a_seek_is_not_one() {
+        let (events, received) = tokio::sync::mpsc::unbounded_channel();
+        let mut loads = Loads {
+            events: Some(received),
+            ..Loads::default()
+        };
+        assert_eq!(loads.count(), 0);
+        for event in [numbered(4), playing(4, 0), numbered(4)] {
+            events.send(event).unwrap();
+        }
+        assert_eq!(loads.count(), 1);
+        events.send(numbered(5)).unwrap();
+        assert_eq!(loads.count(), 2);
+    }
+
+    /// The Mac's output of a player, with a stand-in for the `rodio` sink and for the question about the output.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn on_a_mac_a_players_output_closes_by_itself_and_is_asked_about_again_when_it_opens_again() {
+        use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+        static OPENED: AtomicU32 = AtomicU32::new(0);
+        static CLOSED: AtomicU32 = AtomicU32::new(0);
+        static CHECKS: AtomicU32 = AtomicU32::new(0);
+        struct Raw;
+        impl Sink for Raw {
+            fn write(
+                &mut self,
+                _: librespot_playback::decoder::AudioPacket,
+                _: &mut librespot_playback::convert::Converter,
+            ) -> librespot_playback::audio_backend::SinkResult<()> {
+                Ok(())
+            }
+        }
+        impl Drop for Raw {
+            fn drop(&mut self) {
+                CLOSED.fetch_add(1, SeqCst);
+            }
+        }
+        fn raw(_: Option<String>, _: AudioFormat) -> Box<dyn Sink> {
+            OPENED.fetch_add(1, SeqCst);
+            Box::new(Raw)
+        }
+        // Free at first, then another program holds it.
+        fn check() -> Result<(), OutputProblem> {
+            match CHECKS.fetch_add(1, SeqCst) {
+                0 => Ok(()),
+                _ => Err(OutputProblem::Busy),
+            }
+        }
+        // A player gets this sink too: the raw one opens as soon as it is made.
+        drop(make_sink(raw, Box::new(|_, _| {}), Box::new(|| 1)));
+        assert_eq!(OPENED.load(SeqCst), 0, "a player got the raw output");
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let heard = Arc::clone(&told);
+        let mut sink = resting_sink(
+            raw,
+            check,
+            Box::new(move |load, problem| heard.lock().unwrap().push((load, problem))),
+            Box::new(|| 1),
+        );
+        assert_eq!(OPENED.load(SeqCst), 0, "opened with nothing to play");
+        sink.start().unwrap();
+        sink.stop().unwrap();
+        until("closed", || CLOSED.load(SeqCst) == 1);
+        sink.start().unwrap();
+        assert_eq!(*told.lock().unwrap(), [(Some(1), OutputProblem::Busy)]);
+        assert_eq!((OPENED.load(SeqCst), CHECKS.load(SeqCst)), (1, 2));
+    }
+
     /// Hands every block to the test and waits until it is taken, so the player never runs ahead of the test, however slow
     /// the computer is. A number is the block's place in the song from 1, and `None` says that the player stopped the sink.
     struct HandedOver(SyncSender<Option<u32>>);
@@ -1165,18 +1762,14 @@ mod tests {
         let _current = runtime.enter();
         let session = Session::new(librespot_core::SessionConfig::default(), None);
         let (blocks, heard) = sync_channel(0);
-        let config = PlayerConfig {
-            local_file_directories: vec![dir.clone()],
-            ..player_config(160)
-        };
         playback.output = Some(
             Output::with_sink(
                 session.clone(),
                 runtime.handle(),
                 Arc::clone(&playback.events),
                 160,
-                config,
-                move || Box::new(HandedOver(blocks)),
+                vec![dir.clone()],
+                move |_, _| Box::new(HandedOver(blocks)),
             )
             .unwrap(),
         );

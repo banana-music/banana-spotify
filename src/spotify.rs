@@ -39,7 +39,8 @@ use crate::search;
 
 /// Environment variable set by Banana pointing to this add-on's writable AppContainer directory.
 pub const DATA_DIR_ENV: &str = "BANANA_ADDON_DATA";
-/// The proxy Banana goes through, set by Banana when there is one the sandbox can reach.
+/// The proxy Banana goes through, set by Banana when there is one the sandbox can reach. On a Mac only the web requests use
+/// it: see [`AddonPaths::session_config_behind`].
 const PROXY_ENV: &str = "HTTPS_PROXY";
 const CREDENTIALS_SUBDIR: &str = "credentials";
 const AUDIO_SUBDIR: &str = "audio";
@@ -173,13 +174,18 @@ impl AddonPaths {
     }
 
     /// The session settings for this add-on: `librespot`'s defaults with the temp folder inside `BANANA_ADDON_DATA`, and
-    /// the proxy Banana goes through. `librespot` reads no proxy by itself.
+    /// on Windows the proxy Banana goes through. `librespot` reads no proxy by itself.
     pub fn session_config(&self) -> SessionConfig {
+        self.session_config_behind(std::env::var(PROXY_ENV).ok().as_deref())
+    }
+
+    /// [`Self::session_config`] with `proxy` as the value of `HTTPS_PROXY`. A Mac's `librespot` gets no proxy: it would
+    /// send its HTTPS requests through `hyper-proxy2`'s own TLS, an old `rustls` with known flaws.
+    fn session_config_behind(&self, proxy: Option<&str>) -> SessionConfig {
         SessionConfig {
             tmp_dir: self.temp_dir.clone(),
-            proxy: std::env::var(PROXY_ENV)
-                .ok()
-                .as_deref()
+            proxy: proxy
+                .filter(|_| !cfg!(target_os = "macos"))
                 .and_then(http_proxy),
             ..SessionConfig::default()
         }
@@ -1252,7 +1258,7 @@ fn try_without_proxy(failure: &SpotifyFailure, free_account: bool) -> bool {
 }
 
 /// A new connected session. Many proxies pass web pages only, and music needs a connection of its own kind, so when it
-/// fails through the proxy it is tried once more without.
+/// fails through the proxy it is tried once more without. A Mac's `config` has no proxy, so there it connects once.
 async fn open_session(
     config: SessionConfig,
     cache: Cache,
@@ -2608,6 +2614,14 @@ mod tests {
     }
 
     #[test]
+    fn librespot_gets_the_proxy_on_windows_only() {
+        let paths = AddonPaths::new(std::env::temp_dir()).unwrap();
+        let config = paths.session_config_behind(Some("http://proxy.example:3128"));
+        let expected = (!cfg!(target_os = "macos")).then_some("http://proxy.example:3128/");
+        assert_eq!(config.proxy.as_ref().map(Url::as_str), expected);
+    }
+
+    #[test]
     fn rodio_audio_backend_is_registered() {
         assert!(audio_backend_available());
     }
@@ -3254,6 +3268,20 @@ mod tests {
             None
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The file is not encrypted, so its permissions are what keeps other users of a Mac away from it.
+    #[cfg(unix)]
+    #[test]
+    fn only_the_user_can_open_the_kept_sign_in() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("banana-spotify-mode-{}", std::process::id()));
+        let paths = AddonPaths::new(dir.clone()).unwrap();
+        let made_up = Credentials::with_password("listener", "made-up");
+        paths.librespot_cache().unwrap().save_credentials(&made_up);
+        let file = fs::metadata(paths.credentials_file()).unwrap();
+        assert_eq!(file.permissions().mode() & 0o777, 0o600);
         let _ = fs::remove_dir_all(&dir);
     }
 }

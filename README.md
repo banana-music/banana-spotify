@@ -25,22 +25,31 @@ An optional add-on for [Banana](https://github.com/banana-music/banana) that con
 
 ## Install
 
+These steps are for Banana on Windows x64. Banana doesn't offer this add-on on a Mac yet.
+
 1. In Banana, open Settings (the Accounts tab), then the Add-ons group.
 2. Find Spotify (unofficial) and press Install.
 3. Turn it on. Newly installed add-ons start off.
 
 To remove it, press Uninstall and then Confirm uninstall on the same card. That also deletes its data folder, including your sign-in.
 
+## On a Mac
+
+The add-on can also be [built](#build-and-test) for Macs with Apple silicon, from macOS 15 on. It is the same add-on, with the same risk: it needs Spotify Premium, and your account could be limited or banned.
+
+The sound output opens when a song starts and closes after five seconds with nothing to play, so a paused song doesn't keep the Mac awake.
+
 ## Known problems
 
 - For some accounts Spotify refuses the keys that songs need, so search and pages work but nothing plays. This is [librespot issue #1649](https://github.com/librespot-org/librespot/issues/1649), on Spotify's side. This add-on can't fix it.
 - The search query, the metadata service, the liked songs list, the playlist service and the profiles are undocumented, so Spotify can break them without notice.
-- The add-on plays on Windows' default sound output. When another program holds that output for itself, as some sound mixers do, or there is none, nothing plays, and Banana says why. Pick another output in Windows, then press Retry.
+- The add-on plays on the system's default sound output. When another program holds that output for itself, as some sound mixers do, or there is none, nothing plays, and Banana says why. Pick another output in the settings of Windows or macOS, then press Retry.
 
 ## What has been tested
 
 - One Premium account, on two PCs: sign-in, search, and artist and album pages.
 - Playback on one of those PCs.
+- On a Mac only offline: the tests, and sound with nothing but silence. No sign-in and no song yet.
 - A Free account only offline. librespot ends the whole process for one. The add-on stops it from doing that, removes the sign-in and reports that it did not work.
 
 ## For developers
@@ -71,13 +80,15 @@ After a 429 the add-on sends nothing more to that service until the time Spotify
 
 Results map to Banana's `Track` contract: tracks without a valid 22-character base62 id, title, or artist are dropped, control characters are stripped, artwork is restricted to `https://i.scdn.co/image/<40 hex digits>`, the one form Banana downloads, duplicates are removed by id, and answers are capped at 50 tracks.
 
-`src/playback.rs` drives a `librespot` player with the `rodio` sink and `SoftMixer`. `playback` messages report `playing`, `paused`, `ended` or `failed` with `positionMs` once a second, and carry the id of the play they belong to. Before it makes a player, `src/output.rs` tries Windows' default output with a stream that is never started. When the output is busy (Windows says another program holds it; asked again for about a second first) or missing, the play fails with `reason` `outputBusy` or `noOutput`, for a Banana that names `playbackReason` and `outputReason`, and no player is kept, so the next play asks Windows again. Any other problem is left to the player, which tries more formats.
+`src/playback.rs` drives a `librespot` player with the `rodio` sink and `SoftMixer`. `playback` messages report `playing`, `paused`, `ended` or `failed` with `positionMs` once a second, and carry the id of the play they belong to. Before it makes a player, `src/output.rs` tries Windows' default output with a stream that is never started, and on a Mac asks macOS who holds the output. When the output is busy (another program holds it; asked again for about a second first) or missing, the play fails with `reason` `outputBusy` or `noOutput`, for a Banana that names `playbackReason` and `outputReason`, and no player is kept, so the next play asks again. Any other problem is left to the player, which tries more formats. On a Mac `RestingSink` opens the output for a song and closes it after a while with nothing to play.
 
 ## Connections
 
 Windows does the TLS and judges the certificates (`native-tls`), so the add-on works behind a virus scanner or a work network that reads HTTPS, as long as Windows trusts its certificate.
 
-Banana passes the proxy it goes through as `HTTPS_PROXY`. The web requests use it, and so does `librespot`, for a plain `http://` proxy without a password. Spotify's own connection for the account and playback isn't HTTPS, so some proxies refuse it. Then the add-on connects once more without the proxy.
+On a Mac the add-on does the TLS itself (`rustls`) and knows the certificates of Mozilla's list, which are built in. What macOS has for this needs the service that keeps the user's passwords, and Banana's sandbox keeps an add-on away from it. A certificate that a virus scanner or a work network has added to the Mac is unknown to the add-on, so it cannot connect there.
+
+Banana passes the proxy it goes through as `HTTPS_PROXY`. The web requests use it. On Windows `librespot` uses it too, for a plain `http://` proxy without a password. Spotify's own connection for the account and playback isn't HTTPS, so some proxies refuse it. Then the add-on connects once more without the proxy. On a Mac `librespot` never uses the proxy, because its proxy code checks certificates with an old TLS library that has known flaws, so the add-on can't connect on a network that only lets traffic out through a proxy.
 
 ## Spike findings (2026-12-21)
 
@@ -87,7 +98,7 @@ Banana passes the proxy it goes through as `HTTPS_PROXY`. The web requests use i
 
 ## Build and test
 
-Building requires Rust with the MSVC toolchain on Windows x64 (`rust-toolchain.toml` pins 1.97.1). All tests run offline.
+Building requires Rust (`rust-toolchain.toml` pins 1.97.1), with the MSVC toolchain on Windows x64 or Apple's command line tools on a Mac with Apple silicon. The release tools need Node.js 22. All tests run offline.
 
 ```
 cargo fmt --all --check
@@ -96,24 +107,41 @@ cargo test --locked
 node --test tools/release-tools.test.mjs
 ```
 
+On a Mac, this builds the program for macOS as a release does. The script checks that it starts and needs nothing that macOS doesn't have:
+
+```
+bash scripts/build-macos.sh
+```
+
 ## Releases
 
-Pushing a tag matching `v<version>` (for example `v0.1.0`) runs `.github/workflows/release.yml` as two jobs on `windows-latest`, with every GitHub Action pinned to a full commit SHA and the compiler pinned in `rust-toolchain.toml`.
+Pushing a tag matching `v<version>` (for example `v0.1.0`) runs `.github/workflows/release.yml` as three jobs, with every GitHub Action pinned to a full commit SHA and the compiler pinned in `rust-toolchain.toml`.
 
-1. The `build` job runs with read-only permissions and no secrets. It executes `cargo test --locked`, builds `banana-spotify.exe` in release mode, and uploads only the executable artifact.
-2. The `release` job runs in the protected `release-sign` GitHub Environment. It downloads the executable, stages `bin/banana-spotify.exe` and `addon.json`, writes `banana-addon.json` (failing on tag/version mismatch or if sizes exceed 64 MiB per file or 128 MiB total), signs the exact index bytes with Ed25519 into `banana-addon.json.sig`, verifies the signature against `BANANA_ADDON_PUBLIC_KEY`, and uploads those four files plus `THIRD-PARTY-LICENSES.txt` as a draft GitHub release to be published by hand. Banana reads only the files the index names.
+1. The `build` job runs on `windows-latest` with read-only permissions and no secrets. It executes `cargo test --locked`, builds `banana-spotify.exe` in release mode, and uploads only the executable artifact.
+2. The `build-macos` job does the same on `macos-15`. `scripts/build-macos.sh` builds and checks `banana-spotify-macos`.
+3. The `release` job runs on `windows-latest` in the protected `release-sign` GitHub Environment, and only when both builds passed. It downloads the programs, stages them with `addon.json`, writes a file list for each system (failing on tag/version mismatch or if sizes exceed 64 MiB per file or 128 MiB total), signs the exact bytes of each list with Ed25519 into its `.sig`, verifies the signatures against `BANANA_ADDON_PUBLIC_KEY`, and uploads those eight files plus `THIRD-PARTY-LICENSES.txt` as a draft GitHub release to be published by hand. Banana reads only the files its list names.
+
+| | Windows | macOS |
+|---|---|---|
+| File list | `banana-addon.json` | `banana-addon-macos.json` |
+| Signature | `banana-addon.json.sig` | `banana-addon-macos.json.sig` |
+| Manifest, installed as `addon.json` | `addon.json` | `addon-macos.json` |
+| Program | `banana-spotify.exe`, installed as `bin/banana-spotify.exe` | `banana-spotify-macos`, installed as `bin/banana-spotify` |
+
+`addon-macos.json` is made from `addon.json` during the release. Only the path of the program differs, so `addon.json` is the one manifest to edit.
 
 The `release-sign` secret `BANANA_ADDON_SIGNING_KEY` holds the 32-byte Ed25519 private seed encoded as 64 hex characters or base64. The `release-sign` variable `BANANA_ADDON_PUBLIC_KEY` holds the matching 32-byte Ed25519 public key in the same format so a mismatched secret fails the job before uploading.
 
-For a local dry run, execute `powershell -File scripts/make-release.ps1` (optionally with `BANANA_ADDON_SIGNING_KEY` and `BANANA_ADDON_PUBLIC_KEY` set to a throwaway test pair). Local dry runs do not pass `--require-public-key`, though `sign-index.mjs` still verifies against `BANANA_ADDON_PUBLIC_KEY` when set. Output lands in `dist/` (gitignored) and nothing is uploaded.
+For a local dry run of the Windows files, execute `powershell -File scripts/make-release.ps1` (optionally with `BANANA_ADDON_SIGNING_KEY` and `BANANA_ADDON_PUBLIC_KEY` set to a throwaway test pair). Local dry runs do not pass `--require-public-key`, though `sign-index.mjs` still verifies against `BANANA_ADDON_PUBLIC_KEY` when set. Output lands in `dist/` (gitignored) and nothing is uploaded.
 
 ## Licences
 
-[THIRD-PARTY-LICENSES.txt](THIRD-PARTY-LICENSES.txt) lists every crate built into `banana-spotify.exe`, with its licence text. Each release carries a copy. After a change to `Cargo.lock`, write it again:
+[THIRD-PARTY-LICENSES.txt](THIRD-PARTY-LICENSES.txt) lists every crate built into the program for Windows or the one for macOS, with its licence text. Each release carries a copy. After a change to `Cargo.lock`, write it again:
 
 ```
-cargo metadata --format-version 1 --locked --filter-platform x86_64-pc-windows-msvc > target/metadata.json
-node tools/third-party-licenses.mjs target/metadata.json THIRD-PARTY-LICENSES.txt
+cargo metadata --format-version 1 --locked --filter-platform x86_64-pc-windows-msvc > target/windows.json
+cargo metadata --format-version 1 --locked --filter-platform aarch64-apple-darwin > target/macos.json
+node tools/third-party-licenses.mjs target/windows.json target/macos.json THIRD-PARTY-LICENSES.txt
 ```
 
 CI and the release build fail when the file is out of date.

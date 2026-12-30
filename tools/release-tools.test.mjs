@@ -139,3 +139,126 @@ test('sign-index verifies matching key (hex and base64), rejects missing public 
     fs.rmSync(tmp, {recursive: true, force: true});
   }
 });
+
+const {version: VERSION} = JSON.parse(fs.readFileSync(path.join(ROOT, 'addon.json'), 'utf8'));
+const TAG = 'v' + VERSION;
+
+test('the Windows index keeps its exact bytes, with and without the macOS files beside it', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'banana-sp-windows-'));
+  try {
+    stage(tmp);
+    const sha256 = name => crypto.createHash('sha256').update(fs.readFileSync(path.join(tmp, name))).digest('hex');
+    const expected = `{
+  "schema": 1,
+  "id": "spotify-librespot",
+  "version": "${VERSION}",
+  "files": [
+    {
+      "asset": "banana-spotify.exe",
+      "path": "bin/banana-spotify.exe",
+      "size": 4,
+      "sha256": "${sha256('bin/banana-spotify.exe')}"
+    },
+    {
+      "asset": "addon.json",
+      "path": "addon.json",
+      "size": ${fs.statSync(path.join(tmp, 'addon.json')).size},
+      "sha256": "${sha256('addon.json')}"
+    }
+  ]
+}
+`;
+    const windows = path.join(tmp, 'banana-addon.json');
+    const alone = runNode(MAKE_INDEX, [tmp, TAG]);
+    assert.equal(alone.status, 0, alone.stderr);
+    assert.equal(fs.readFileSync(windows, 'utf8'), expected);
+
+    // The macOS index does not touch it, and it comes out the same with the macOS files there.
+    fs.writeFileSync(path.join(tmp, 'bin', 'banana-spotify-macos'), 'a macOS program');
+    const macos = runNode(MAKE_INDEX, [tmp, TAG, '--macos']);
+    assert.equal(macos.status, 0, macos.stderr);
+    assert.equal(fs.readFileSync(windows, 'utf8'), expected);
+    fs.rmSync(windows);
+    const beside = runNode(MAKE_INDEX, [tmp, TAG]);
+    assert.equal(beside.status, 0, beside.stderr);
+    assert.equal(fs.readFileSync(windows, 'utf8'), expected);
+  } finally {
+    fs.rmSync(tmp, {recursive: true, force: true});
+  }
+});
+
+test('--macos writes its own index, and a manifest that is addon.json with only the program changed', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'banana-sp-macos-'));
+  try {
+    const lf = fs.readFileSync(path.join(ROOT, 'addon.json'), 'utf8').replaceAll('\r\n', '\n');
+    // The release job checks the repository out on Windows, where the lines end in CRLF.
+    for (const [name, source] of [['lf', lf], ['crlf', lf.replaceAll('\n', '\r\n')]]) {
+      const dir = path.join(tmp, name);
+      stage(dir);
+      fs.writeFileSync(path.join(dir, 'addon.json'), source);
+      fs.writeFileSync(path.join(dir, 'bin', 'banana-spotify-macos'), 'a macOS program');
+      const made = runNode(MAKE_INDEX, [dir, TAG, '--macos']);
+      assert.equal(made.status, 0, made.stderr);
+
+      assert.equal(fs.readFileSync(path.join(dir, 'addon.json'), 'utf8'), source);
+      const manifest = fs.readFileSync(path.join(dir, 'addon-macos.json'), 'utf8');
+      assert.equal(manifest, source.replace('/banana-spotify.exe"', '/banana-spotify"'));
+      const expected = JSON.parse(source);
+      expected.provider.executable = 'bin/banana-spotify';
+      assert.deepEqual(JSON.parse(manifest), expected);
+
+      const listed = (asset, target, staged) => {
+        const bytes = fs.readFileSync(path.join(dir, staged));
+        const sha256 = crypto.createHash('sha256').update(bytes).digest('hex');
+        return {asset, path: target, size: bytes.length, sha256};
+      };
+      assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, 'banana-addon-macos.json'), 'utf8')), {
+        schema: 1,
+        id: 'spotify-librespot',
+        version: VERSION,
+        files: [
+          listed('banana-spotify-macos', 'bin/banana-spotify', 'bin/banana-spotify-macos'),
+          listed('addon-macos.json', 'addon.json', 'addon-macos.json'),
+        ],
+      });
+    }
+  } finally {
+    fs.rmSync(tmp, {recursive: true, force: true});
+  }
+});
+
+test('--macos refuses a missing or oversize program, another tag and a manifest without the Windows program', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'banana-sp-refuse-'));
+  try {
+    const program = path.join(tmp, 'bin', 'banana-spotify-macos');
+    const refused = (why, extraEnv) => {
+      const run = runNode(MAKE_INDEX, [tmp, '--macos'], extraEnv);
+      assert.notEqual(run.status, 0);
+      assert.match(run.stderr, why);
+      assert.equal(fs.existsSync(path.join(tmp, 'banana-addon-macos.json')), false);
+    };
+    stage(tmp);
+    refused(/staged file is missing: bin\/banana-spotify-macos/);
+    fs.writeFileSync(program, 'a macOS program');
+    refused(/tag v9\.9\.9 does not match/, {GITHUB_REF_NAME: 'v9.9.9'});
+    fs.truncateSync(program, 64 * 1024 * 1024 + 1);
+    refused(/exceeds 64 MiB/);
+    fs.writeFileSync(program, 'a macOS program');
+    const {provider} = JSON.parse(fs.readFileSync(path.join(ROOT, 'addon.json'), 'utf8'));
+    stage(tmp, {provider: {...provider, executable: 'bin/another.exe'}});
+    refused(/provider\.executable must be bin\/banana-spotify\.exe/);
+  } finally {
+    fs.rmSync(tmp, {recursive: true, force: true});
+  }
+});
+
+test('the licence list covers both programs', () => {
+  const list = fs.readFileSync(path.join(ROOT, 'THIRD-PARTY-LICENSES.txt'), 'utf8').replaceAll('\r\n', '\n');
+  assert.match(list.split('\n')[0], /for Windows and macOS$/);
+  // One that only the Windows program has, and one that only the macOS program has.
+  assert.match(list, /^schannel \d/m);
+  assert.match(list, /^security-framework \d/m);
+  // The objc2 crates ship no licence text, and theirs asks for its text in every copy.
+  assert.match(list, /^objc2 \d.*\n {2}Licence: MIT\n/m);
+  assert.match(list, /^Copyright \d+ Mads Marquart$/m);
+});

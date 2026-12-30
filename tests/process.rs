@@ -358,6 +358,7 @@ fn a_stored_sign_in_shows_the_username_unless_profiles_are_read() {
 
 /// A clean Windows has no Visual C++ runtime, and a program that needs it does not start there. `RUSTFLAGS` in the
 /// environment replaces `.cargo/config.toml`, so the finished program is what counts.
+#[cfg(windows)]
 #[test]
 fn the_program_needs_no_visual_c_runtime() {
     let program = std::fs::read(env!("CARGO_BIN_EXE_banana-spotify")).unwrap();
@@ -398,4 +399,54 @@ fn the_quality_is_taken_without_an_answer() {
     send(&mut stdin, r#"{"type":"shutdown"}"#);
     assert!(child.wait().unwrap().success());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The same for a Mac: a library from anywhere but macOS, such as Homebrew, is missing on most of them.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_program_needs_only_the_libraries_of_macos() {
+    let listed = Command::new("/usr/bin/otool")
+        .arg("-L")
+        .arg(env!("CARGO_BIN_EXE_banana-spotify"))
+        .output()
+        .expect("otool, from Apple's command line tools");
+    let listed = String::from_utf8(listed.stdout).unwrap();
+    // The first line names the program itself.
+    let libraries: Vec<&str> = listed.lines().skip(1).map(str::trim).collect();
+    assert!(
+        libraries
+            .iter()
+            .any(|library| library.starts_with("/usr/lib/libSystem.")),
+        "the names can be found"
+    );
+    for library in libraries {
+        assert!(
+            library.starts_with("/usr/lib/") || library.starts_with("/System/Library/"),
+            "{library}"
+        );
+    }
+}
+
+/// The TLS of macOS asks the service that keeps the user's passwords, which Banana's sandbox does not let the add-on reach. With
+/// it no HTTPS request works there, and outside of the sandbox nothing shows that.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_program_does_not_use_the_tls_of_macos() {
+    let listed = Command::new("/usr/bin/nm")
+        .arg("-u")
+        .arg(env!("CARGO_BIN_EXE_banana-spotify"))
+        .output()
+        .expect("nm, from Apple's command line tools");
+    let listed = String::from_utf8(listed.stdout).unwrap();
+    let needs = |name: &str| listed.lines().any(|line| line.trim() == name);
+    assert!(needs("_connect"), "the names can be found");
+    // The second part judges certificates with the ones that macOS trusts, which asks that service too.
+    for part in ["_SSL", "_SecTrust"] {
+        let names: Vec<&str> = listed
+            .lines()
+            .map(str::trim)
+            .filter(|name| name.starts_with(part))
+            .collect();
+        assert!(names.is_empty(), "{names:?}");
+    }
 }

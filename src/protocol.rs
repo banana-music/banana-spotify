@@ -217,9 +217,9 @@ pub enum PlaybackState {
 pub enum FailReason {
     /// Spotify refused the song's key. Banana can then play the account's songs another way.
     KeyRefused,
-    /// Windows' sound output is held by another program for itself, so nothing else can play on it.
+    /// The system's sound output is held by another program for itself, so nothing else can play on it.
     OutputBusy,
-    /// Windows has no sound output.
+    /// The system has no sound output.
     NoOutput,
 }
 

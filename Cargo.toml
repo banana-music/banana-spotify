@@ -13,23 +13,38 @@ name = "banana-spotify"
 path = "src/main.rs"
 
 [dependencies]
-# native-tls lets Windows do the TLS and judge the certificates. A virus scanner or a work network that reads HTTPS signs
-# with its own certificate, which is in the Windows store and in no built-in list.
+# What does the TLS is below, for each system on its own.
 # Pinned to librespot dev (15e02e86) because crates.io 0.8.0 fails to compile with current vergen-lib resolution.
-librespot-core = { git = "https://github.com/librespot-org/librespot", rev = "15e02e86c72d96dd39d548e3749f00abe39ffdde", default-features = false, features = ["native-tls"] }
-librespot-oauth = { git = "https://github.com/librespot-org/librespot", rev = "15e02e86c72d96dd39d548e3749f00abe39ffdde", default-features = false, features = ["native-tls"] }
+librespot-core = { git = "https://github.com/librespot-org/librespot", rev = "15e02e86c72d96dd39d548e3749f00abe39ffdde", default-features = false }
+librespot-oauth = { git = "https://github.com/librespot-org/librespot", rev = "15e02e86c72d96dd39d548e3749f00abe39ffdde", default-features = false }
 librespot-protocol = { git = "https://github.com/librespot-org/librespot", rev = "15e02e86c72d96dd39d548e3749f00abe39ffdde" }
-librespot-playback = { git = "https://github.com/librespot-org/librespot", rev = "15e02e86c72d96dd39d548e3749f00abe39ffdde", default-features = false, features = ["rodio-backend", "native-tls"] }
+librespot-playback = { git = "https://github.com/librespot-org/librespot", rev = "15e02e86c72d96dd39d548e3749f00abe39ffdde", default-features = false, features = ["rodio-backend"] }
 getrandom = "0.3"
 log = "0.4"
 protobuf = "3"
-reqwest = { version = "0.12", default-features = false, features = ["native-tls"] }
+reqwest = { version = "0.12", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time"] }
 url = "2.5"
 # The output check before a player is made (src/output.rs). The same cpal rodio uses, patched below.
 cpal = "0.16"
+
+# native-tls lets Windows do the TLS and judge the certificates. A virus scanner or a work network that reads HTTPS signs
+# with its own certificate, which is in the Windows store and in no built-in list. In `librespot` the choice counts for all its
+# parts, and it takes only one.
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+librespot-core = { git = "https://github.com/librespot-org/librespot", rev = "15e02e86c72d96dd39d548e3749f00abe39ffdde", default-features = false, features = ["native-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["native-tls"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# On a Mac native-tls needs the service that keeps the user's passwords, and Banana's sandbox keeps an add-on away from it. So
+# the add-on does the TLS itself, with the certificates of Mozilla's list built in. It does not know a certificate that a virus
+# scanner or a work network has added to the Mac, and there it cannot connect.
+librespot-core = { git = "https://github.com/librespot-org/librespot", rev = "15e02e86c72d96dd39d548e3749f00abe39ffdde", default-features = false, features = ["rustls-tls-webpki-roots"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots"] }
+# Who holds the sound output for itself, which cpal does not say. The version cpal already uses.
+coreaudio-rs = { version = "0.13", default-features = false, features = ["core_audio", "audio_toolbox"] }
 
 # cpal 0.16.0 ends the add-on inside Banana's sandbox as soon as sound starts. vendor/cpal is that release with one
 # line changed; see vendor/README.md. rodio 0.21 and librespot take 0.16 only, so a newer cpal cannot be used yet.
