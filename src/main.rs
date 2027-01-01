@@ -55,6 +55,7 @@ fn run() -> Result<(), String> {
         capabilities: CAPABILITIES.iter().map(|c| (*c).to_owned()).collect(),
         name: Some(NAME.into()),
         cover_only: true,
+        quality: true,
     };
     send(&hello)?;
 
@@ -178,6 +179,7 @@ fn serve(
             HostMessage::Stop { id } => shared(playback).stop(id),
             HostMessage::Seek { id, position_ms } => shared(playback).seek(id, position_ms),
             HostMessage::Volume { percent, .. } => shared(playback).set_volume(percent),
+            HostMessage::Quality { kbps } => shared(playback).set_quality(kbps),
         }
     }
 }

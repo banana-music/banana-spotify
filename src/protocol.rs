@@ -58,6 +58,8 @@ pub struct Features {
     pub isrc: bool,
     /// `coverOnly` on this add-on's `hello`, and with it on a `collection` request for a picture alone.
     pub cover_only: bool,
+    /// `quality` on this add-on's `hello`, and with it the message of that name.
+    pub quality: bool,
 }
 
 impl Features {
@@ -76,6 +78,7 @@ impl Features {
             output_reason: has("outputReason"),
             isrc: has("isrc"),
             cover_only: has("coverOnly"),
+            quality: has("quality"),
         }
     }
 
@@ -191,6 +194,10 @@ pub enum HostMessage {
     Volume {
         id: u32,
         percent: u8,
+    },
+    /// The most kbps to ask Spotify for, from the next play on: 96, 160 or 320. Only a Banana that names `quality` sends it.
+    Quality {
+        kbps: u16,
     },
     Shutdown,
 }
@@ -364,6 +371,9 @@ pub enum AddonMessage {
         /// Asks Banana for `coverOnly` on its `collection` requests. Needs `cover_only` in [`Features`].
         #[serde(default, skip_serializing_if = "is_false")]
         cover_only: bool,
+        /// Asks Banana for `quality`. Needs `quality` in [`Features`].
+        #[serde(default, skip_serializing_if = "is_false")]
+        quality: bool,
     },
     Results {
         id: u32,
@@ -463,8 +473,14 @@ fn tracks_fit(tracks: &[Track]) -> bool {
 impl AddonMessage {
     /// The same message without the optional fields this Banana does not read.
     pub fn for_features(mut self, features: Features) -> Self {
-        if let Self::Hello { cover_only, .. } = &mut self {
+        if let Self::Hello {
+            cover_only,
+            quality,
+            ..
+        } = &mut self
+        {
             *cover_only &= features.cover_only;
+            *quality &= features.quality;
         }
         if let Self::Playback { reason, .. } = &mut self {
             *reason = reason.filter(|reason| reason.known_to(features));
@@ -619,6 +635,7 @@ pub fn decode_host(body: &[u8]) -> Result<HostMessage, FrameError> {
         Some("pause" | "resume" | "stop") => &["type", "id"],
         Some("seek") => &["type", "id", "positionMs"],
         Some("volume") => &["type", "id", "percent"],
+        Some("quality") => &["type", "kbps"],
         Some("shutdown") => &["type"],
         _ => return Err(FrameError::Malformed),
     };
@@ -746,6 +763,7 @@ mod tests {
             capabilities: vec!["browse".into()],
             name: None,
             cover_only: true,
+            quality: true,
         };
         let sent = |words| {
             let frame = encode_frame(&hello.clone().for_features(Features::parse(words)));
@@ -754,6 +772,10 @@ mod tests {
         assert_eq!(
             sent("artists coverOnly"),
             r#"{"type":"hello","protocol":1,"capabilities":["browse"],"coverOnly":true}"#
+        );
+        assert_eq!(
+            sent("quality"),
+            r#"{"type":"hello","protocol":1,"capabilities":["browse"],"quality":true}"#
         );
         // A Banana that does not know the field would stop the add-on for it.
         for older in ["", "artists releaseDate outputReason"] {
@@ -772,12 +794,28 @@ mod tests {
     }
 
     #[test]
+    fn the_quality_is_one_number_and_nothing_else() {
+        assert_eq!(
+            decode_host(br#"{"type":"quality","kbps":320}"#).unwrap(),
+            HostMessage::Quality { kbps: 320 }
+        );
+        for bad in [
+            &br#"{"type":"quality"}"#[..],
+            br#"{"type":"quality","kbps":"320"}"#,
+            br#"{"type":"quality","id":1,"kbps":320}"#,
+        ] {
+            assert_eq!(decode_host(bad), Err(FrameError::Malformed));
+        }
+    }
+
+    #[test]
     fn addon_hello_and_account_golden_frames_match_host_contract() {
         let hello = AddonMessage::Hello {
             protocol: PROTOCOL,
             capabilities: vec!["account".into()],
             name: Some("Spotify (unofficial)".into()),
             cover_only: false,
+            quality: false,
         };
         let expected = r#"{"type":"hello","protocol":1,"capabilities":["account"],"name":"Spotify (unofficial)"}"#;
         assert_eq!(encode_frame(&hello).unwrap(), framed(expected));
