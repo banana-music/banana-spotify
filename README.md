@@ -25,7 +25,7 @@ An optional add-on for [Banana](https://github.com/banana-music/banana) that con
 
 ## Install
 
-These steps are for Banana on Windows x64. Banana doesn't offer this add-on on a Mac yet.
+These steps are for Banana on Windows x64. They are the same in a Banana for Mac that offers this add-on.
 
 1. In Banana, open Settings (the Accounts tab), then the Add-ons group.
 2. Find Spotify (unofficial) and press Install.
